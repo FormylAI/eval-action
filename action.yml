@@ -1,0 +1,92 @@
+name: formyl eval
+description: >-
+  Runs your agent over a formyl dataset on each pull request, compares the run with a baseline, comments the verdicts
+  on the pull request, and fails the check when a scorer you name is worse.
+author: Formyl, LLC
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  project:
+    description: The formyl project's slug.
+    required: true
+  dataset:
+    description: The dataset, by name or ID, and its version as `<name>@<version>` (the newest when left out).
+    required: true
+  command:
+    description: >-
+      The command that runs your agent on one case, run by `bash -c` from the repository's working directory once per
+      case and trial: the case's input as JSON on stdin, its answer on stdout, scores written to FORMYL_SCORES_FILE.
+    required: true
+  api-key:
+    description: >-
+      A formyl API key with the read and write scopes, from a secret. Empty on a pull request from a fork (secrets
+      aren't given to one): the eval doesn't run, and the check passes with a notice.
+    required: true
+  scorers:
+    description: >-
+      The scorers of the run, by name or ID, one a line or separated by commas. A `worse` verdict for one of these
+      fails the check; so does what can't be judged for one (unless allow-uncompared).
+    required: false
+    default: ""
+  trials:
+    description: How many times each case is run.
+    required: false
+    default: "1"
+  baseline:
+    description: >-
+      `main`: the default branch's newest finished run of the same dataset version. `rerun`: run the same command on
+      the pull request's base commit, as a run named `base-<sha7>`, and compare with that.
+    required: false
+    default: main
+  require-baseline:
+    description: Fail the check when there is no baseline run to compare with (without it, that passes, said so).
+    required: false
+    default: "false"
+  allow-uncompared:
+    description: >-
+      Pass a named scorer the gate can't judge (not in both runs, no verdict, too few cases, missing scores), and a
+      comparison without agent_error_rate, with a note, instead of failing.
+    required: false
+    default: "false"
+  base-setup:
+    description: >-
+      With `baseline: rerun`, a command run once by `bash -c` in the base commit's work tree before its run (install
+      its dependencies, say).
+    required: false
+    default: ""
+  concurrency:
+    description: Commands run at once.
+    required: false
+    default: "4"
+  timeout:
+    description: A command running longer (300s, 5m) is stopped, and its output is an error.
+    required: false
+    default: 300s
+  scores-timeout:
+    description: How long to wait for formyl's own check scores of a run before comparing.
+    required: false
+    default: 10m
+  github-token:
+    description: "The token the comment is written with; it needs `pull-requests: write`."
+    required: false
+    default: ${{ github.token }}
+  github-api-url:
+    description: GitHub's REST API (GitHub Enterprise Server's, say).
+    required: false
+    default: ${{ github.api_url }}
+
+outputs:
+  run-id:
+    description: The run's ID.
+  run-url:
+    description: The run's page on formyl's console.
+  gate-failed:
+    description: "`true` when the gate failed the check, else `false`."
+  comparison-json:
+    description: The comparison with the baseline as formyl's API answers it (JSON), or empty with no baseline.
+
+runs:
+  using: node24
+  main: dist/index.js
