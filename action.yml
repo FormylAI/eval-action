@@ -26,8 +26,10 @@ inputs:
     required: true
   scorers:
     description: >-
-      The scorers of the run, by name or ID, one a line or separated by commas. A `worse` verdict for one of these
-      fails the check; so does what can't be judged for one (unless allow-uncompared).
+      The scorers of the run, by name or ID, one a line or separated by commas: your own (`upload`), formyl's checks,
+      or judges (each judges every output once per judge trial, calling your model provider on your key, on every
+      pull request). A `worse` verdict for one of these fails the check; so does what can't be judged for one (unless
+      allow-uncompared). A pairwise scorer can't be one (it judges two runs: formyl pairings create).
     required: false
     default: ""
   trials:
@@ -65,7 +67,7 @@ inputs:
     required: false
     default: 300s
   scores-timeout:
-    description: How long to wait for formyl's own check scores of a run before comparing.
+    description: How long to wait for formyl's own check and judge scores of a run before comparing.
     required: false
     default: 10m
   github-token:

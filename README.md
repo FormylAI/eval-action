@@ -63,7 +63,7 @@ decides the check.
 | `dataset` | (required) | The dataset by name or ID, `name@version` for a version (the newest otherwise). |
 | `command` | (required) | The command that runs your agent on one case (below). |
 | `api-key` | (required) | A formyl API key with the `read` and `write` scopes, from a secret. `FORMYL_API_KEY` in the step's `env` works too. |
-| `scorers` | none | The run's scorers, by name or ID, one a line or separated by commas. A `worse` verdict for one fails the check. |
+| `scorers` | none | The run's scorers, by name or ID, one a line or separated by commas: your own, formyl's checks, or judges (below). A `worse` verdict for one fails the check. |
 | `trials` | `1` | How many times each case is run. |
 | `baseline` | `main` | `main` or `rerun` (below). |
 | `require-baseline` | `false` | Fail when there is no baseline to compare with. |
@@ -71,12 +71,41 @@ decides the check.
 | `base-setup` | none | With `baseline: rerun`, a command run once in the base commit's tree before its run (`npm ci`, say). |
 | `concurrency` | `4` | Commands run at once. |
 | `timeout` | `300s` | A command running longer is stopped; its output is an error. |
-| `scores-timeout` | `10m` | How long to wait for formyl's own check scores of a run before comparing. |
+| `scores-timeout` | `10m` | How long to wait for formyl's own check and judge scores of a run before comparing. |
 | `github-token` | `${{ github.token }}` | The token the comment is written with. |
 | `github-api-url` | `${{ github.api_url }}` | GitHub's REST API. |
 
 The step's `env` may also set `FORMYL_API_URL` (default `https://api.formyl.ai`) and `FORMYL_CONSOLE_URL` (where run
-links point, default `https://console.formyl.ai`).
+links point, default `https://console.formyl.ai`). The links in the comment and `run-url` carry `?w=<workspace>` (the
+key's workspace, read once with `GET /v1/me`), so the console opens them in that workspace even when another of yours
+is active; when it can't be read, they are given without it.
+
+## Judges in `scorers`
+
+A `judge` scorer is a model judging each output with your prompt, through a provider key your team saved on formyl's
+console (Model keys). Name one in `scorers` as any other:
+
+```yaml
+          scorers: |
+            accuracy
+            helpful
+```
+
+Once the run is finished, formyl judges each `ok` output once per judge trial (the judge's `trials`, 1 to 5), and the
+Action waits for every judge trial (up to `scores-timeout`) before comparing. A judge that couldn't score an output (its
+provider refused or was down, its answer unusable) records an error score saying why: it counts as scored, and the
+comparison counts it `errored`. A judge's verdict gates the check as any scorer's does.
+
+**What a judge costs, on every pull request:** each pull request's run calls your provider once per `ok` output per
+judge trial (again when the provider is down or its answer can't be read), billed to your provider key, not to formyl.
+A dataset of 50 cases, `trials: 1`, and a judge of 3 trials is at least 150 calls a push; `baseline: rerun` runs the
+base commit too, doubling it the first time. What they cost is the run's `judgeCost` (`GET /v1/runs/{runId}`, and each
+run of the comparison in `comparison-json`), which the run's page on the console (`run-url`) shows; calls whose model
+formyl has no price for are counted there as unpriced, never as free.
+
+A pairwise scorer (value type `preference`) judges two finished runs side by side, never one run, so it can't be in
+`scorers` (the check fails, saying so). Pair the pull request's run and its baseline after the Action, with
+`formyl pairings create --baseline <runId> --candidate <runId> --scorer <id>`; its verdict is in their comparison.
 
 ## Outputs
 
@@ -156,7 +185,7 @@ The gate is `formyl eval`'s:
 A verdict is `better` or `worse` when the 95% paired-bootstrap interval excludes zero and the sign test agrees at 5%,
 `within noise` otherwise, and `too few` below 10 matched cases. The comment gives each scorer's and metric's verdict as
 a word, its change, interval and counts, the cases that changed most for the scorers that matter, and links to both
-runs' pages.
+runs' pages and to the comparison's.
 
 The check also fails when the eval itself can't finish (formyl refused or didn't answer, an unknown dataset or scorer,
 values your command wrote that couldn't be sent): the comment and an error annotation say why, with the run's link.

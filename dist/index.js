@@ -600,6 +600,21 @@ function createApi(options) {
     send,
     sleep,
     pause,
+    /**
+     * The workspace's public ID (getMe), which the console's links carry (`?w=<publicId>`) to open in that workspace;
+     * null when it can't be read. Asked once, for at most 10 s, never again: a link is printed without it rather than
+     * wait or fail.
+     */
+    workspacePublicId: async () => {
+      try {
+        const signal = AbortSignal.timeout(1e4);
+        const r = await send("reading the workspace", () => client.GET("/v1/me", { signal }), { retry: false });
+        const id = r.body?.workspace?.publicId;
+        return typeof id === "string" && id !== "" ? id : null;
+      } catch {
+        return null;
+      }
+    },
     listDatasets: (project) => read(
       "listing the datasets",
       () => client.GET("/v1/datasets", { params: { query: { project } } })
@@ -610,10 +625,19 @@ function createApi(options) {
         params: { path: { datasetId, version }, query: { limit: 1e3, ...cursor ? { cursor } : {} } }
       })
     ),
-    listScorers: (project, name, cursor) => read(
+    /** With `archived`, archived scorers are listed too (public-api 1.14.0; an older api lists them all anyway). */
+    listScorers: (project, name, cursor, archived = false) => read(
       "listing the scorers",
       () => client.GET("/v1/scorers", {
-        params: { query: { project, limit: 1e3, ...name ? { name } : {}, ...cursor ? { cursor } : {} } }
+        params: {
+          query: {
+            project,
+            limit: 1e3,
+            ...name ? { name } : {},
+            ...archived ? { archived: true } : {},
+            ...cursor ? { cursor } : {}
+          }
+        }
       })
     ),
     /** Never sent twice: a second createRun after a lost answer would make a second run. */
@@ -680,7 +704,7 @@ var TWO_32 = 4294967296;
 var TWO_NEG_32 = 1 / TWO_32;
 var MAX_INDEX_RANGE = 2 ** 21;
 
-// ../../packages/stats/src/verdict.ts
+// ../../packages/stats/src/rule.ts
 var MIN_CASES = 10;
 var SIGNIFICANCE = 0.05;
 
@@ -854,34 +878,44 @@ async function findDataset(api, project, wanted) {
   return { id: dataset.id, name: dataset.name, version: version.number, caseCount: version.caseCount };
 }
 var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var JUDGE_TRIALS = { min: 1, max: 5, default: 1 };
+function judgeTrialsOf(config) {
+  const t = config !== null && typeof config === "object" && !Array.isArray(config) ? config.trials : void 0;
+  return typeof t === "number" && Number.isInteger(t) && t >= JUDGE_TRIALS.min && t <= JUDGE_TRIALS.max ? t : JUDGE_TRIALS.default;
+}
+var runScorerOf = (s) => ({
+  id: s.id,
+  name: s.name,
+  kind: s.kind,
+  valueType: s.valueType,
+  ...s.kind === "judge" ? { judgeTrials: judgeTrialsOf(s.config) } : {}
+});
+var pairwiseScorerMessage = (scorers) => `${scorers.map((s) => s.name).join(", ")}: a pairwise scorer, which judges two finished runs side by side, never one run, so a run can't be scored by it. Once this run and its baseline are finished, pair them: ` + scorers.map((s) => `formyl pairings create --baseline <runId> --candidate <runId> --scorer ${s.id}`).join("; ");
+var archivedScorerMessage = (project, name, id) => `project ${project}'s scorer ${JSON.stringify(name)} is archived, so new runs can't use it. An owner can unarchive it on the console's Scorers page, or with: formyl scorers unarchive ${id}`;
 async function resolveScorers(api, project, wanted) {
   const found = [];
   let all;
+  const listed = (name, archived) => collect(
+    paged(
+      (c) => api.listScorers(project, name, c, archived),
+      (a) => a.scorers
+    )
+  );
   for (const want of wanted) {
     let scorer;
     if (UUID.test(want)) {
-      all ??= await collect(
-        paged(
-          (c) => api.listScorers(project, void 0, c),
-          (a) => a.scorers
-        )
-      );
+      all ??= await listed(void 0, true);
       scorer = all.find((s) => s.id.toLowerCase() === want.toLowerCase());
     } else {
-      const named2 = await collect(
-        paged(
-          (c) => api.listScorers(project, want, c),
-          (a) => a.scorers
-        )
-      );
-      scorer = named2.at(-1);
+      scorer = (await listed(want, false)).filter((s) => !s.archivedAt).at(-1);
+      if (!scorer) scorer = (await listed(want, true)).at(-1);
     }
     if (!scorer)
       throw new UsageError(
         `project ${project} has no scorer ${JSON.stringify(want)}. Make one for the scores your command writes with: formyl scorers create --project ${project} --name ${want} --kind upload --value-type number`
       );
-    if (!found.some((s) => s.id === scorer.id))
-      found.push({ id: scorer.id, name: scorer.name, kind: scorer.kind, valueType: scorer.valueType });
+    if (scorer.archivedAt) throw new UsageError(archivedScorerMessage(project, scorer.name, scorer.id));
+    if (!found.some((s) => s.id === scorer.id)) found.push(runScorerOf(scorer));
   }
   return found;
 }
@@ -894,7 +928,8 @@ function defaultRunName(git3, now) {
   if (git3.commit) return `${git3.branch ?? "detached"}@${git3.commit.slice(0, 7)}`;
   return `eval ${now.toISOString().slice(0, 19).replace("T", " ")}`;
 }
-var runUrl = (consoleUrl, project, runId) => `${consoleUrl.replace(/\/+$/, "")}/w/${encodeURIComponent(project)}/runs/${runId}`;
+var runUrl = (consoleUrl, project, runId, workspace) => `${consoleUrl.replace(/\/+$/, "")}/w/${encodeURIComponent(project)}/runs/${runId}` + (workspace ? `?w=${encodeURIComponent(workspace)}` : "");
+var comparisonUrl = (consoleUrl, project, baselineId, candidateIds, narrowedTo = {}, workspace) => `${consoleUrl.replace(/\/+$/, "")}/w/${encodeURIComponent(project)}/compare?baseline=${encodeURIComponent(baselineId)}&candidates=${candidateIds.map(encodeURIComponent).join(",")}` + (narrowedTo.metricsNone ? "&metrics=none" : "") + (narrowedTo.scorers ?? []).map((s) => `&scorer=${encodeURIComponent(s)}`).join("") + (workspace ? `&w=${encodeURIComponent(workspace)}` : "");
 var journalPath = (cwd, runId) => join(cwd, ".formyl", "runs", `${runId}.scores.jsonl`);
 function createBatcher(api, runId, limits, onFailure, journal) {
   let pending = [];
@@ -1028,12 +1063,9 @@ async function resendJournal(api, runId, path, completed, scorers) {
   return send.length;
 }
 var isNamed = (s, named2) => named2.includes(s.name) || named2.some((n) => n.toLowerCase() === s.id.toLowerCase());
-function refuseJudges(scorers, named2) {
-  const judges = scorers.filter((s) => s.kind === "judge" && isNamed(s, named2));
-  if (judges.length > 0)
-    throw new UsageError(
-      `${judges.map((j) => j.name).join(", ")}: a judge scorer, which formyl doesn't run yet, so --scorer can't name it`
-    );
+function refusePairwise(scorers, named2) {
+  const pairwise = scorers.filter((s) => s.valueType === "preference" && isNamed(s, named2));
+  if (pairwise.length > 0) throw new UsageError(pairwiseScorerMessage(pairwise));
 }
 async function runEvaluation(input2, deps) {
   const { api, log } = deps;
@@ -1054,12 +1086,19 @@ async function runEvaluation(input2, deps) {
     dataset = await findDataset(api, project, { name: detail.dataset.id, version: detail.dataset.version });
     const projectScorers = await collect(
       paged(
-        (c) => api.listScorers(project, void 0, c),
+        (c) => api.listScorers(project, void 0, c, true),
         (a) => a.scorers
       )
     );
-    scorers = projectScorers.filter((s) => detail.scorers.includes(s.id)).map((s) => ({ id: s.id, name: s.name, kind: s.kind, valueType: s.valueType }));
-    refuseJudges(scorers, input2.scorers);
+    scorers = projectScorers.filter((s) => detail.scorers.includes(s.id)).map(runScorerOf);
+    const others = input2.scorers.filter((n) => !scorers.some((s) => isNamed(s, [n])));
+    refusePairwise(
+      others.flatMap((n) => {
+        const s = projectScorers.filter((x) => isNamed(x, [n])).at(-1);
+        return s ? [runScorerOf(s)] : [];
+      }),
+      others
+    );
     deps.checkScorers?.(scorers);
     for await (const o of paged(
       (c) => api.listOutputs(detail.id, c),
@@ -1073,7 +1112,7 @@ async function runEvaluation(input2, deps) {
     if (dataset.caseCount === 0)
       throw new UsageError(`${dataset.name}@${dataset.version} has no cases: add some before running it`);
     scorers = await resolveScorers(api, project, input2.scorers);
-    refuseJudges(scorers, input2.scorers);
+    refusePairwise(scorers, input2.scorers);
     deps.checkScorers?.(scorers);
     run = await api.createRun({
       project,
@@ -1087,7 +1126,8 @@ async function runEvaluation(input2, deps) {
       source: deps.source
     });
   }
-  const url = runUrl(deps.consoleUrl, project, run.id);
+  const workspace = deps.workspace === void 0 ? await api.workspacePublicId() : deps.workspace;
+  const url = runUrl(deps.consoleUrl, project, run.id, workspace);
   const total = dataset.caseCount * run.trials;
   log(`run ${run.name} (${run.id}) of ${dataset.name}@${dataset.version}: ${url}`);
   if (before > 0) log(`resuming: ${before} of ${total} outputs were completed before`);
@@ -1203,6 +1243,7 @@ The run stays running with the outputs it has (${url}). To finish it: ${resume}`
   problems.sort((a, b) => a.caseKey === b.caseKey ? a.trial - b.trial : a.caseKey < b.caseKey ? -1 : 1);
   const result = {
     url,
+    workspace,
     dataset,
     scorers,
     counts,
@@ -1252,6 +1293,22 @@ async function defaultBranch(cwd, env, flag) {
   return { branch: "main", from: "the default, main" };
 }
 
+// ../../packages/eval-core/src/words.ts
+var signed = (n) => n === null || n === void 0 ? "\u2013" : `${n > 0 ? "+" : n < 0 ? "\u2212" : ""}${fmt(Math.abs(n))}`;
+function fmt(n) {
+  if (n === 0) return "0";
+  if (Math.abs(n) >= 1e3) return n.toFixed(0);
+  return String(Number(n.toPrecision(3)));
+}
+var interval = (v) => v.low === null ? "\u2013" : `[${signed(v.low)}, ${signed(v.high)}]`;
+var describeVerdict = (v) => `mean change ${signed(v.mean)}, 95% interval ${interval(v)} over ${v.n} cases, sign test p ${fmt(v.signTest.p)}`;
+function verdictWord(v) {
+  if (!v) return "not compared";
+  if (v.kind === "within_noise") return "within noise";
+  if (v.kind === "too_few") return `too few (<${MIN_CASES})`;
+  return v.kind;
+}
+
 // ../../packages/eval-core/src/compare.ts
 async function findBranchBaseline(api, q) {
   const { runs } = await api.listRuns({
@@ -1264,33 +1321,47 @@ async function findBranchBaseline(api, q) {
   return runs.find((r) => r.id !== q.exclude) ?? null;
 }
 var SCORES_POLL_MS = 5e3;
+var SCORED_BY_FORMYL = /* @__PURE__ */ new Set(["check", "judge"]);
+function scoringShortfall(scorer, ok, scores) {
+  if (scorer.kind === "judge") {
+    const trials = scorer.judgeTrials ?? 1;
+    const scored2 = /* @__PURE__ */ new Set();
+    for (const s of scores) {
+      const t = s.judgeTrial ?? 0;
+      if (Number.isInteger(t) && t >= 0 && t < trials) scored2.add(`${s.outputId}\0${t}`);
+    }
+    return scored2.size >= ok * trials ? null : `${scorer.name} ${scored2.size} of ${ok * trials} judge trials`;
+  }
+  const scored = new Set(scores.map((s) => s.outputId)).size;
+  return scored >= ok ? null : `${scorer.name} ${scored} of ${ok}`;
+}
+var scoresWaitingMessage = (short) => `waiting for formyl to score the run (${short.join(", ")})`;
+var scoresTimeoutMessage = (timeoutMs, short, option = "--scores-timeout") => `formyl's scores of this run are not all in after ${timeoutMs / 1e3} s (${short.join(", ")}): not comparing without them. Compare later with formyl comparisons get, or raise ${option}.`;
 async function waitForScores(api, q, log) {
-  const checks = q.scorers.filter((s) => s.kind === "check");
-  if (checks.length === 0) return;
+  const waited = q.scorers.filter((s) => SCORED_BY_FORMYL.has(s.kind));
+  if (waited.length === 0) return;
   const stopped = () => {
     if (q.signal?.aborted) throw new Interrupted("waiting for formyl's scores: interrupted");
   };
   const run = await api.getRun(q.runId);
-  const wanted = run.outputs.completed - run.outputs.errors;
+  const ok = run.outputs.completed - run.outputs.errors;
   const deadline = Date.now() + q.timeoutMs;
   for (let logged = false; ; ) {
     stopped();
     const short = [];
-    for (const s of checks) {
-      const scored = /* @__PURE__ */ new Set();
+    for (const s of waited) {
+      const scores = [];
       for await (const score2 of paged(
         (c) => api.listScores(q.runId, s.id, c),
         (a) => a.scores
       ))
-        scored.add(score2.outputId);
-      if (scored.size < wanted) short.push(`${s.name} ${scored.size} of ${wanted}`);
+        scores.push(score2);
+      const shortfall = scoringShortfall(s, ok, scores);
+      if (shortfall) short.push(shortfall);
     }
     if (short.length === 0) return;
-    if (Date.now() >= deadline)
-      throw new FormylError(
-        `formyl's scores of this run are not all in after ${q.timeoutMs / 1e3} s (${short.join(", ")}): not comparing without them. Compare later with formyl comparisons get, or raise --scores-timeout.`
-      );
-    if (!logged) log(`waiting for formyl to score the run (${short.join(", ")})`);
+    if (Date.now() >= deadline) throw new FormylError(scoresTimeoutMessage(q.timeoutMs, short, q.timeoutName));
+    if (!logged) log(scoresWaitingMessage(short));
     logged = true;
     await api.pause(SCORES_POLL_MS, q.signal);
   }
@@ -1304,7 +1375,15 @@ async function fetchComparison(api, q, log) {
       () => api.client.GET("/v1/comparisons", { params: { query } }),
       { retry: true, pass: [422], ...q.signal ? { signal: q.signal } : {} }
     );
-    if (r.status === 200) return { comparison: r.body, narrowed };
+    if (r.status === 200)
+      return {
+        comparison: r.body,
+        narrowed,
+        narrowedTo: {
+          ...query.scorer ? { scorers: query.scorer } : {},
+          ...query.metrics === "none" ? { metricsNone: true } : {}
+        }
+      };
     const body = r.body;
     const can = body.narrowWith ?? [];
     const tooBig = body.error === "comparison_too_large" || body.error === "too_many_metrics";
@@ -1326,14 +1405,6 @@ async function fetchComparison(api, q, log) {
     throw new ApiError(describeRefusal(what, 422, body), 422, body);
   }
 }
-var signed = (n) => n === null || n === void 0 ? "\u2013" : `${n > 0 ? "+" : n < 0 ? "\u2212" : ""}${fmt(Math.abs(n))}`;
-function fmt(n) {
-  if (n === 0) return "0";
-  if (Math.abs(n) >= 1e3) return n.toFixed(0);
-  return String(Number(n.toPrecision(3)));
-}
-var interval = (v) => v.low === null ? "\u2013" : `[${signed(v.low)}, ${signed(v.high)}]`;
-var describeVerdict = (v) => `mean change ${signed(v.mean)}, 95% interval ${interval(v)} over ${v.n} cases, sign test p ${fmt(v.signTest.p)}`;
 var isNamed2 = (s, named2) => named2.includes(s.scorer.name) || named2.some((n) => n.toLowerCase() === s.scorer.id.toLowerCase());
 function gate(c, named2, opts = {}) {
   const reasons = [];
@@ -1377,12 +1448,6 @@ function gate(c, named2, opts = {}) {
     reasons.push(`agent_error_rate is worse (the agent failed more often): ${describeVerdict(errors.verdict)}`);
   return { failed: reasons.length > 0, reasons, notes };
 }
-function verdictWord(v) {
-  if (!v) return "not compared";
-  if (v.kind === "within_noise") return "within noise";
-  if (v.kind === "too_few") return `too few (<${MIN_CASES})`;
-  return v.kind;
-}
 async function compareWithBaseline(api, q, log) {
   let info;
   if (q.baseline.kind === "run") {
@@ -1407,7 +1472,13 @@ async function compareWithBaseline(api, q, log) {
   const signal = q.signal;
   await waitForScores(
     api,
-    { runId: q.runId, scorers: q.scorers, timeoutMs: q.scoresTimeoutMs, ...signal ? { signal } : {} },
+    {
+      runId: q.runId,
+      scorers: q.scorers,
+      timeoutMs: q.scoresTimeoutMs,
+      ...q.scoresTimeoutName ? { timeoutName: q.scoresTimeoutName } : {},
+      ...signal ? { signal } : {}
+    },
     log
   );
   const onRun = q.scorers.filter((s) => isNamed(s, q.named));
@@ -1424,6 +1495,7 @@ async function compareWithBaseline(api, q, log) {
     baseline: info,
     comparison: fetched.comparison,
     narrowed: fetched.narrowed,
+    url: comparisonUrl(q.consoleUrl, q.project, info.id, [q.runId], fetched.narrowedTo, q.workspace),
     gate: gate(candidate, q.named, {
       missing,
       ...q.allowUncompared ? { allowUncompared: true } : {},
@@ -1679,6 +1751,7 @@ async function runEval(input2, deps) {
     cwd: deps.cwd,
     git: deps.git,
     consoleUrl: deps.consoleUrl,
+    ...deps.workspace !== void 0 ? { workspace: deps.workspace } : {},
     log: deps.log,
     ...deps.signal ? { signal: deps.signal } : {},
     ...deps.batch ? { batch: deps.batch } : {},
@@ -2008,7 +2081,7 @@ function render(r, limits) {
     const git3 = b.git.branch || b.git.commit ? `, ${b.git.branch ? `${md(b.git.branch)} ` : ""}${md((b.git.commit ?? "?").slice(0, 7))}` : "";
     const finished = b.finishedAt ? `, finished ${b.finishedAt.slice(0, 16).replace("T", " ")} UTC, ${ago(r.now.getTime() - new Date(b.finishedAt).getTime())}` : ", not finished";
     out.push(
-      `This run: ${runLink ?? md(c.run.name)}${head} \xB7 Baseline: [${r.compared.baselineLabel ?? md(b.name)}](${r.compared.baselineUrl})${git3}${finished}`,
+      `This run: ${runLink ?? md(c.run.name)}${head} \xB7 Baseline: [${r.compared.baselineLabel ?? md(b.name)}](${r.compared.baselineUrl})${git3}${finished} \xB7 [The comparison](${r.compared.comparisonUrl})`,
       ""
     );
   } else if (runLink) out.push(`This run: ${runLink}${head}`, "");
@@ -2148,7 +2221,7 @@ function traces(c) {
 }
 
 // src/version.ts
-var VERSION = "0.1.0";
+var VERSION = "0.2.0";
 
 // src/workflow.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
@@ -2331,6 +2404,9 @@ async function evaluate(ctx) {
       cwd: io.cwd,
       env: io.env,
       scoresTimeoutMs: inputs.scoresTimeoutMs,
+      scoresTimeoutName: "scores-timeout",
+      consoleUrl: ctx.consoleUrl,
+      workspace: result.workspace,
       ...inputs.allowUncompared ? { allowUncompared: true } : {},
       allowUncomparedName: "allow-uncompared",
       ...signal ? { signal } : {}
@@ -2376,7 +2452,8 @@ async function evaluate(ctx) {
       comparison,
       named: inputs.scorers,
       narrowed: compared.narrowed,
-      baselineUrl: `${ctx.consoleUrl.replace(/\/+$/, "")}/w/${encodeURIComponent(inputs.project)}/runs/${comparison.baseline.id}`,
+      baselineUrl: runUrl(ctx.consoleUrl, inputs.project, comparison.baseline.id, result.workspace),
+      comparisonUrl: compared.url,
       ...baselineLabel ? { baselineLabel } : {},
       cases: await caseTables(api, comparison.baseline.id, result.run.id, c, inputs.scorers, wf)
     };
@@ -2563,6 +2640,8 @@ async function rerunBase(ctx, result, pr, command) {
         cwd: tree,
         git: { commit: sha, branch: null },
         consoleUrl: ctx.consoleUrl,
+        // Read once, by the pull request's run.
+        workspace: result.workspace,
         log: wf.log,
         ...signal ? { signal } : {}
       }
@@ -2574,7 +2653,13 @@ async function rerunBase(ctx, result, pr, command) {
       wf.log(`base run: ${base.problems.length} values the command wrote could not be sent (they count as missing)`);
     await waitForScores(
       api,
-      { runId: base.run.id, scorers: base.scorers, timeoutMs: inputs.scoresTimeoutMs, ...signal ? { signal } : {} },
+      {
+        runId: base.run.id,
+        scorers: base.scorers,
+        timeoutMs: inputs.scoresTimeoutMs,
+        timeoutName: "scores-timeout",
+        ...signal ? { signal } : {}
+      },
       wf.log
     );
     return { runId: base.run.id, sha };
