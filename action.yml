@@ -43,7 +43,9 @@ inputs:
     required: false
     default: main
   require-baseline:
-    description: Fail the check when there is no baseline run to compare with (without it, that passes, said so).
+    description: >-
+      Fail the check when there is no baseline run to compare with (without it, the check is gray, not proven, and
+      doesn't block a merge).
     required: false
     default: "false"
   allow-uncompared:
@@ -71,13 +73,24 @@ inputs:
     required: false
     default: 10m
   github-token:
-    description: "The token the comment is written with; it needs `pull-requests: write`."
+    description: >-
+      The token the comment, the status and the report check are written with, the pull request's labels and the
+      base commit's .formyl/policy.yml read with, and the `formyl: accept` label made with; it needs
+      `pull-requests: write`, `statuses: write`, `checks: write` and `contents: read`.
     required: false
     default: ${{ github.token }}
   github-api-url:
     description: GitHub's REST API (GitHub Enterprise Server's, say).
     required: false
     default: ${{ github.api_url }}
+  check-name:
+    description: >-
+      The name of the commit status the Action posts on the pull request's head commit (success for green and gray,
+      failure for red), the one to require; its report, a check run, is named after it (`formyl / report`). At most 91
+      characters. Give each job that runs the Action its own (`formyl / support`, say) so one doesn't overwrite
+      another.
+    required: false
+    default: formyl
 
 outputs:
   run-id:
@@ -85,7 +98,9 @@ outputs:
   run-url:
     description: The run's page on formyl's console.
   gate-failed:
-    description: "`true` when the gate failed the check, else `false`."
+    description: >-
+      `true` when the check is red for what formyl found or for the policy file (not for values that couldn't be
+      sent alone), else `false`.
   comparison-json:
     description: The comparison with the baseline as formyl's API answers it (JSON), or empty with no baseline.
 

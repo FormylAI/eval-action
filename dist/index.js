@@ -5,7 +5,19 @@ import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access, mkdtemp, rm as rm2 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join as join2, resolve } from "node:path";
+import { delimiter, join as join3, resolve as resolve2 } from "node:path";
+
+// ../../packages/eval-core/src/decide.ts
+import { createHash } from "node:crypto";
+
+// ../../packages/stats/src/rule.ts
+var MIN_CASES = 10;
+var SIGNIFICANCE = 0.05;
+
+// ../../packages/stats/src/rng.ts
+var TWO_32 = 4294967296;
+var TWO_NEG_32 = 1 / TWO_32;
+var MAX_INDEX_RANGE = 2 ** 21;
 
 // ../../node_modules/.pnpm/openapi-fetch@0.17.0/node_modules/openapi-fetch/dist/index.mjs
 var PATH_PARAM_RE = /\{[^{}]+\}/g;
@@ -503,6 +515,12 @@ var FormylError = class extends Error {
   exitCode = EXIT.failed;
   name = "FormylError";
   runUrl;
+  /**
+   * Set when the API didn't answer at all: no connection, or no answer within a try's deadline (`timedOut`). `sent` is
+   * false when the request certainly never left (the connection refused, the host not found), so nothing was done;
+   * otherwise it may have reached the API, which may have done it. Still a FormylError, by class and name.
+   */
+  unreachable;
 };
 var Interrupted = class extends FormylError {
   exitCode = EXIT.interrupted;
@@ -516,49 +534,70 @@ var MAX_WAIT_MS = 6e4;
 var ApiError = class extends FormylError {
   status;
   body;
-  constructor(message2, status, body) {
+  /** The wait the answer's Retry-After asked for, when it had one (a 429 or a 503 `busy`, say). */
+  retryAfterMs;
+  constructor(message2, status, body, retryAfterMs2) {
     super(message2);
     this.status = status;
     this.body = body;
+    this.retryAfterMs = retryAfterMs2;
   }
   get code() {
     const error = this.body?.error;
     return typeof error === "string" ? error : void 0;
   }
 };
+var NOT_SENT = /* @__PURE__ */ new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"]);
+function unreachable(message2, timedOut, sent) {
+  const e = new FormylError(message2);
+  e.unreachable = { timedOut, sent };
+  return e;
+}
+var MIN_TRY_MS = 1e3;
+function neverSent(error) {
+  const cause = error.cause;
+  const codes = [cause?.code, ...(cause?.errors ?? []).map((e) => e.code)].filter((c) => c !== void 0);
+  return codes.length > 0 && codes.every((c) => NOT_SENT.has(String(c)));
+}
 function retryAfterMs(response) {
   const value = response.headers.get("retry-after");
   if (!value || !/^\d+$/.test(value.trim())) return void 0;
   return Math.min(Number(value) * 1e3, MAX_WAIT_MS);
 }
-function describeRefusal(what, status, body) {
-  const code = body?.error;
+function describeRefusal(what, status, body, unauthorized) {
+  const code2 = body?.error;
   const text = typeof body === "string" ? body : JSON.stringify(body ?? null);
   const detail = text.length > 1e3 ? `${text.slice(0, 1e3)}\u2026` : text;
+  if (status === 401 && unauthorized) return `${what}: ${unauthorized} (401 ${code2 ?? "unauthorized"})`;
   if (status === 401)
-    return `${what}: FORMYL_API_KEY was refused (401 ${code ?? "unauthorized"}). Check the key, and that FORMYL_API_URL is the API it was made for.`;
-  if (status === 403 && code === "forbidden_scope")
+    return `${what}: FORMYL_API_KEY was refused (401 ${code2 ?? "unauthorized"}). Check the key, and that FORMYL_API_URL is the API it was made for.`;
+  if (status === 403 && code2 === "forbidden_scope")
     return `${what}: the API key lacks a scope this needs (403 forbidden_scope). formyl eval, formyl upload and evaluate() need a key with the read and write scopes.`;
-  if (status === 403 && code === "forbidden_project")
+  if (status === 403 && code2 === "forbidden_project")
     return `${what}: the API key is limited to another project (403 forbidden_project).`;
   return `${what}: ${status} ${detail}`;
 }
 function createApi(options) {
+  const tries = options.retry?.tries ?? TRIES;
+  const maxWait = options.retry?.maxWaitMs ?? MAX_WAIT_MS;
+  const tryTimeout = options.retry?.tryTimeoutMs;
+  const budget = options.retry?.budgetMs;
   const baseUrl = options.baseUrl.replace(/\/+$/, "");
-  const sleep = options.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const sleep2 = options.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   const client = createPublicClient({
     baseUrl,
     token: options.apiKey,
+    ...options.headers ? { headers: options.headers } : {},
     // Bound late, so a replacement of globalThis.fetch is used.
     fetch: options.fetch ?? ((input2) => globalThis.fetch(input2))
   });
-  const pause = (ms, signal) => new Promise((resolve2) => {
-    if (signal?.aborted) return resolve2();
+  const pause = (ms, signal) => new Promise((resolve3) => {
+    if (signal?.aborted) return resolve3();
     let timer;
     const done = () => {
       if (timer) clearTimeout(timer);
       signal?.removeEventListener("abort", done);
-      resolve2();
+      resolve3();
     };
     signal?.addEventListener("abort", done, { once: true });
     if (options.sleep) void options.sleep(ms).then(done);
@@ -568,29 +607,50 @@ function createApi(options) {
     const stopped = () => {
       if (opts.signal?.aborted) throw new Interrupted(`${what}: interrupted`);
     };
+    const started = Date.now();
+    const left = () => budget === void 0 ? Number.POSITIVE_INFINITY : budget - (Date.now() - started);
+    const again = (attempt, wait) => opts.retry && attempt < tries && (budget === void 0 || left() - wait >= MIN_TRY_MS);
     for (let attempt = 1; ; attempt++) {
       stopped();
       let sent;
+      const tryMs = Math.min(tryTimeout ?? Number.POSITIVE_INFINITY, left());
+      const deadline = Number.isFinite(tryMs) ? AbortSignal.timeout(Math.max(tryMs, 0)) : void 0;
+      const signal = deadline && opts.signal ? AbortSignal.any([opts.signal, deadline]) : deadline ?? opts.signal;
       try {
-        sent = await call();
+        sent = await call(signal);
       } catch (error) {
         stopped();
         const cause = error.cause?.message;
-        const reason = [error.message, cause].filter(Boolean).join(": ");
-        if (opts.retry && attempt < TRIES) {
-          await pause(Math.min(1e3 * 2 ** (attempt - 1), MAX_WAIT_MS), opts.signal);
+        const timedOut = deadline?.aborted === true;
+        const reason = timedOut ? `no answer within ${Math.round(tryMs)} ms` : [error.message, cause].filter(Boolean).join(": ");
+        const wait2 = Math.min(1e3 * 2 ** (attempt - 1), maxWait);
+        if (!timedOut && again(attempt, wait2)) {
+          await pause(wait2, opts.signal);
           continue;
         }
-        throw new FormylError(`${what}: couldn't reach ${baseUrl} (${reason})`);
+        throw unreachable(
+          `${what}: couldn't reach ${baseUrl} (${reason})`,
+          deadline?.aborted === true,
+          !(deadline?.aborted !== true && neverSent(error))
+        );
       }
       const { response } = sent;
       const body = response.ok ? sent.data : sent.error;
       if (response.ok || opts.pass?.includes(response.status)) return { status: response.status, body, response };
-      if (opts.retry && RETRY_STATUSES.has(response.status) && attempt < TRIES) {
-        await pause(retryAfterMs(response) ?? Math.min(1e3 * 2 ** (attempt - 1), MAX_WAIT_MS), opts.signal);
+      const asked = retryAfterMs(response);
+      const wait = asked ?? Math.min(1e3 * 2 ** (attempt - 1), maxWait);
+      if (RETRY_STATUSES.has(response.status) && (asked ?? 0) <= maxWait && again(attempt, wait)) {
+        await pause(wait, opts.signal);
         continue;
       }
-      throw new ApiError(describeRefusal(what, response.status, body), response.status, body);
+      const code2 = body?.error;
+      const advice = options.refusal?.(response.status, typeof code2 === "string" ? code2 : void 0);
+      throw new ApiError(
+        advice === void 0 ? describeRefusal(what, response.status, body, options.unauthorized) : `${what}: ${advice}`,
+        response.status,
+        body,
+        asked
+      );
     }
   }
   const read = async (what, call) => (await send(what, call, { retry: true })).body;
@@ -598,7 +658,7 @@ function createApi(options) {
     baseUrl,
     client,
     send,
-    sleep,
+    sleep: sleep2,
     pause,
     /**
      * The workspace's public ID (getMe), which the console's links carry (`?w=<publicId>`) to open in that workspace;
@@ -683,6 +743,19 @@ function createApi(options) {
         body: { scores }
       })
     ),
+    /**
+     * Records a result that passed without being proven (public-api 1.38.0). Sent again with the same body and key
+     * after a lost answer: api answers the record it made, and records nothing new. A 404 (an api from before 1.38.0,
+     * or no such run) and a 409 `too_many_acceptances` are answered, not thrown: recordAcceptance says them.
+     */
+    createAcceptance: (runId, body, key, signal) => send(
+      "recording the result on the run",
+      () => client.POST("/v1/runs/{runId}/acceptances", {
+        params: { path: { runId }, header: { "Idempotency-Key": key } },
+        body
+      }),
+      { retry: true, pass: [404, 409], ...signal ? { signal } : {} }
+    ),
     /** The same status again changes nothing, so it is safe to repeat. */
     finishRun: (runId, status) => read(
       "finishing the run",
@@ -698,15 +771,6 @@ async function* paged(page, items) {
     cursor = answer.nextCursor;
   } while (cursor);
 }
-
-// ../../packages/stats/src/rng.ts
-var TWO_32 = 4294967296;
-var TWO_NEG_32 = 1 / TWO_32;
-var MAX_INDEX_RANGE = 2 ** 21;
-
-// ../../packages/stats/src/rule.ts
-var MIN_CASES = 10;
-var SIGNIFICANCE = 0.05;
 
 // ../../packages/eval-core/src/engine.ts
 import { randomUUID } from "node:crypto";
@@ -796,13 +860,13 @@ function checkScore(entry, scorers) {
   if (scorer.kind !== "upload")
     return fail(`${scorer.name} is a ${scorer.kind} scorer, which takes no uploads (only upload scorers do)`);
   const v = entry.value;
-  const shown = typeof v === "number" ? String(v) : JSON.stringify(v ?? null);
+  const shown2 = typeof v === "number" ? String(v) : JSON.stringify(v ?? null);
   if (scorer.valueType === "number" && !(typeof v === "number" && Number.isFinite(v)))
-    return fail(`a number scorer takes a finite number, not ${shown}`);
+    return fail(`a number scorer takes a finite number, not ${shown2}`);
   if (scorer.valueType === "boolean" && typeof v !== "boolean")
-    return fail(`a boolean scorer takes true or false, not ${shown}`);
+    return fail(`a boolean scorer takes true or false, not ${shown2}`);
   if (scorer.valueType === "label" && !(typeof v === "string" && v.length > 0 && [...v].length <= LABEL_LIMIT_CHARS))
-    return fail(`a label scorer takes a string of 1 to ${LABEL_LIMIT_CHARS} characters, not ${shown.slice(0, 60)}`);
+    return fail(`a label scorer takes a string of 1 to ${LABEL_LIMIT_CHARS} characters, not ${shown2.slice(0, 60)}`);
   if (typeof v === "string" && textProblem(v))
     return fail(`the label holds ${textProblem(v)}, which formyl can't store`);
   const reason = entry.reason ?? null;
@@ -813,11 +877,11 @@ function checkScore(entry, scorers) {
   return { score: { scorer: scorer.name, value: v, reason } };
 }
 function checkScores(value, scorers) {
-  const list = Array.isArray(value) ? value : isObject(value) && !("scorer" in value) ? Object.entries(value).map(([scorer, v]) => ({ scorer, value: v })) : void 0;
-  if (!list) return { problems: [] };
+  const list2 = Array.isArray(value) ? value : isObject(value) && !("scorer" in value) ? Object.entries(value).map(([scorer, v]) => ({ scorer, value: v })) : void 0;
+  if (!list2) return { problems: [] };
   const scores = [];
   const problems = [];
-  for (const entry of list) {
+  for (const entry of list2) {
     if (!isObject(entry)) {
       problems.push(`a score must be an object { scorer, value, reason? }, not ${JSON.stringify(entry)}; left out`);
       continue;
@@ -956,11 +1020,11 @@ function createBatcher(api, runId, limits, onFailure, journal) {
         await file.close();
       }
     } catch (e) {
-      const code = e.code;
-      if (code !== "EROFS" && code !== "EACCES" && code !== "EPERM") throw e;
+      const code2 = e.code;
+      if (code2 !== "EROFS" && code2 !== "EACCES" && code2 !== "EPERM") throw e;
       journaling = false;
       journal.warn(
-        `can't write the score journal ${journal.path} (${code}): going on without it, so scores lost before their upload are not sent by --resume (the gate still fails on missing scores)`
+        `can't write the score journal ${journal.path} (${code2}): going on without it, so scores lost before their upload are not sent by --resume (the gate still fails on missing scores)`
       );
     }
   };
@@ -1122,6 +1186,7 @@ async function runEvaluation(input2, deps) {
       trials: input2.trials ?? 1,
       scorers: scorers.map((s) => s.id),
       ...input2.metadata ? { metadata: input2.metadata } : {},
+      ...input2.promptVersion ? { promptVersion: input2.promptVersion } : {},
       git: deps.git,
       source: deps.source
     });
@@ -1293,6 +1358,504 @@ async function defaultBranch(cwd, env, flag) {
   return { branch: "main", from: "the default, main" };
 }
 
+// ../../packages/eval-core/src/policy.ts
+import { execFile as execFile2 } from "node:child_process";
+import { lstat, open as open2, realpath } from "node:fs/promises";
+import { isAbsolute, join as join2, relative, resolve, sep } from "node:path";
+
+// ../../packages/eval-core/src/policy-yaml.ts
+var PolicyError = class extends Error {
+  name = "PolicyError";
+  path;
+  line;
+  constructor(path, line, problem) {
+    super(line === null ? `${path}: ${problem}` : `${path} line ${line}: ${problem}`);
+    this.path = path;
+    this.line = line;
+  }
+};
+var MAX_BYTES = 65536;
+var MAX_NESTING = 16;
+var TOO_LARGE = `larger than 64 KiB (${MAX_BYTES} bytes); a policy file is at most that`;
+function keySegment(key) {
+  let plain = key !== "";
+  for (const c of key) if (c === "." || c === "[" || c === "]" || c === '"' || c === "\\") plain = false;
+  if (plain) return key;
+  let out = '"';
+  for (const c of key) out += c === '"' || c === "\\" ? `\\${c}` : c;
+  return `${out}"`;
+}
+var keyPath = (parent, key) => parent === "" ? keySegment(key) : `${parent}.${keySegment(key)}`;
+var itemPath = (parent, index) => `${parent}[${index}]`;
+var at = (kp) => kp === "" ? "" : `${kp}: `;
+var JSON_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
+var HEX4 = /^[0-9a-fA-F]{4}$/;
+var NULLS = /* @__PURE__ */ new Set(["null", "Null", "NULL", "~"]);
+function spacesAt(s, from = 0) {
+  let i = from;
+  while (s[i] === " ") i++;
+  return i - from;
+}
+function trimEndSpaces(s) {
+  let end = s.length;
+  while (end > 0 && s[end - 1] === " ") end--;
+  return s.slice(0, end);
+}
+var isItem = (text) => text === "-" || text.startsWith("- ") || text.startsWith("-	");
+var isMarker = (content) => (content.startsWith("---") || content.startsWith("...")) && (content.length === 3 || content[3] === " ");
+function refusedChar(code2) {
+  return code2 < 32 && code2 !== 9 && code2 !== 10 || code2 >= 127 && code2 <= 159 || code2 === 65279;
+}
+var codePoint = (code2) => `U+${code2.toString(16).toUpperCase().padStart(4, "0")}`;
+function parseYamlSubset(text, path) {
+  const where2 = /* @__PURE__ */ new Map();
+  const lineOf = (kp) => where2.get(kp) ?? null;
+  const fail = (no, problem) => {
+    throw new PolicyError(path, no, problem);
+  };
+  if (Buffer.byteLength(text, "utf8") > MAX_BYTES) throw new PolicyError(path, null, TOO_LARGE);
+  const lines = [];
+  const body = (text.startsWith("\uFEFF") ? text.slice(1) : text).split("\r\n").join("\n");
+  let started = false;
+  for (const [index, line] of body.split("\n").entries()) {
+    const no = index + 1;
+    for (let c = 0; c < line.length; c++) {
+      const code2 = line.charCodeAt(c);
+      if (code2 === 65279) fail(no, "a byte order mark (U+FEFF) after the start of the file");
+      if (refusedChar(code2))
+        fail(no, `a control character (${codePoint(code2)}); write it as an escape in double quotes`);
+    }
+    let lead = 0;
+    while (line[lead] === " " || line[lead] === "	") lead++;
+    if (lead === line.length) continue;
+    if (line.slice(0, lead).includes("	")) fail(no, "a tab in the indentation; indent with spaces");
+    const content = line.slice(lead);
+    if (content.startsWith("#")) continue;
+    if (lead === 0 && isMarker(content)) {
+      const rest = content.slice(3 + spacesAt(content, 3));
+      if (!started && content.startsWith("---") && (rest === "" || rest.startsWith("#"))) {
+        started = true;
+        if (lines.length === 0) continue;
+      }
+      fail(no, "a document marker (--- or ...) after the start; the policy file is one document");
+    }
+    lines.push({ no, indent: lead, text: content });
+  }
+  function quoted(text2, kp, no) {
+    if (text2[0] === "'") {
+      const parts = [];
+      for (let i2 = 1; i2 < text2.length; i2++) {
+        if (text2[i2] !== "'") parts.push(text2[i2]);
+        else if (text2[i2 + 1] === "'") {
+          parts.push("'");
+          i2++;
+        } else return { value: parts.join(""), end: i2 + 1 };
+      }
+      return fail(no, `${at(kp)}a quoted value must end on its line`);
+    }
+    for (let i2 = 1; i2 < text2.length; i2++) {
+      const c = text2[i2];
+      if (c === '"') return { value: JSON.parse(text2.slice(0, i2 + 1)), end: i2 + 1 };
+      if (c < " ") fail(no, `${at(kp)}a control character in a double-quoted value; write it as an escape, such as \\t`);
+      if (c === "\\") {
+        const e = text2[i2 + 1];
+        if (e === void 0) break;
+        if (e === "u") {
+          if (!HEX4.test(text2.slice(i2 + 2, i2 + 6))) fail(no, `${at(kp)}\\u needs four hex digits`);
+          i2 += 5;
+        } else if ('"\\/bfnrt'.includes(e)) i2++;
+        else fail(no, `${at(kp)}"\\${e}" isn't one of JSON's escapes`);
+      }
+    }
+    return fail(no, `${at(kp)}a quoted value must end on its line`);
+  }
+  function afterQuoted(rest, kp, no) {
+    const spaces = spacesAt(rest);
+    if (spaces === rest.length || spaces > 0 && rest[spaces] === "#") return;
+    let blank = 0;
+    while (rest[blank] === " " || rest[blank] === "	") blank++;
+    if (rest.slice(0, blank).includes("	")) fail(no, "a tab outside quotes; use spaces");
+    fail(no, `${at(kp)}text after a quoted value`);
+  }
+  function checkStart(plain, kp, no) {
+    const c = plain[0];
+    const spaced = plain.length === 1 || plain[1] === " ";
+    if (c === "&") fail(no, `${at(kp)}anchors (&) aren't supported`);
+    if (c === "*") fail(no, `${at(kp)}aliases (*) aren't supported`);
+    if (c === "!") fail(no, `${at(kp)}tags (!) aren't supported`);
+    if (c === "[" || c === "{")
+      fail(no, `${at(kp)}flow collections ([ ] and { }) aren't supported; use a block list or map`);
+    if (c === "|" || c === ">")
+      fail(no, `${at(kp)}block scalars (| and >) aren't supported; keep the value on one line`);
+    if (c === "?" && spaced) fail(no, `${at(kp)}complex keys (?) aren't supported`);
+    if (c === "-" && spaced) fail(no, `${at(kp)}a list must start on a line of its own`);
+    if ("%@`,]}".includes(c)) fail(no, `${at(kp)}a plain value can't start with "${c}"; quote it`);
+  }
+  function inline(text2, kp, no) {
+    const rest = text2.slice(spacesAt(text2));
+    if (rest === "" || rest.startsWith("#")) return { scalar: false };
+    if (rest[0] === '"' || rest[0] === "'") {
+      const q = quoted(rest, kp, no);
+      afterQuoted(rest.slice(q.end), kp, no);
+      return { scalar: true, value: q.value };
+    }
+    const comment2 = rest.indexOf(" #");
+    const plain = trimEndSpaces(comment2 === -1 ? rest : rest.slice(0, comment2));
+    if (plain.includes("	")) fail(no, "a tab outside quotes; use spaces");
+    checkStart(plain, kp, no);
+    if (NULLS.has(plain)) fail(no, `${at(kp)}${plain} reads as no value; quote it for the text, or leave the key out`);
+    if (plain.includes(": ") || plain.endsWith(":"))
+      fail(no, `${at(kp)}a plain value can't hold ": " or end in ":"; quote it`);
+    if (plain === "true") return { scalar: true, value: true };
+    if (plain === "false") return { scalar: true, value: false };
+    if (JSON_NUMBER.test(plain)) {
+      const n = Number(plain);
+      if (!Number.isFinite(n)) fail(no, `${at(kp)}a number too large to hold`);
+      return { scalar: true, value: n === 0 ? 0 : n };
+    }
+    return { scalar: true, value: plain };
+  }
+  function splitKey(text2, no) {
+    if (text2[0] === '"' || text2[0] === "'") {
+      let q;
+      try {
+        q = quoted(text2, "", no);
+      } catch {
+        return null;
+      }
+      const colon = q.end + spacesAt(text2, q.end);
+      if (text2[colon] === ":" && (colon + 1 === text2.length || text2[colon + 1] === " "))
+        return { key: q.value, rest: text2.slice(colon + 1) };
+      return null;
+    }
+    for (let i2 = 0; i2 < text2.length; i2++) {
+      if (text2[i2] === "#" && i2 > 0 && text2[i2 - 1] === " ") return null;
+      if (text2[i2] === ":" && (i2 + 1 === text2.length || text2[i2 + 1] === " "))
+        return { key: trimEndSpaces(text2.slice(0, i2)), rest: text2.slice(i2 + 1) };
+    }
+    return null;
+  }
+  let i = 0;
+  function node(indent, kp, depth) {
+    return isItem(lines[i].text) ? list2(indent, kp, false, depth) : map(indent, kp, depth);
+  }
+  function enter(depth) {
+    if (depth > MAX_NESTING) fail(lines[i].no, `nested deeper than ${MAX_NESTING} levels`);
+  }
+  function map(n, kp, depth) {
+    enter(depth);
+    const out = {};
+    let inlineOf = null;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.indent < n) break;
+      if (line.indent > n)
+        fail(
+          line.no,
+          inlineOf === null ? "unexpected indentation" : `${inlineOf}: a continued line; a value must fit on one line`
+        );
+      if (isItem(line.text)) fail(line.no, "a list item among keys");
+      const quotedKey = line.text[0] === '"' || line.text[0] === "'";
+      const split = splitKey(line.text, line.no);
+      if (split === null) {
+        if (quotedKey) {
+          const q = quoted(line.text, "", line.no);
+          if (line.text[q.end + spacesAt(line.text, q.end)] === ":") fail(line.no, 'expected ": " after a quoted key');
+        } else if (line.text.includes("	")) fail(line.no, "a tab outside quotes; use spaces");
+        fail(line.no, 'expected "key: value" here');
+      }
+      const { key, rest } = split;
+      if (!quotedKey) {
+        if (key === "") fail(line.no, "a key can't be empty");
+        if (key.includes("	")) fail(line.no, "a tab outside quotes; use spaces");
+        checkStart(key, "", line.no);
+      }
+      const ckp = keyPath(kp, key);
+      if (Object.hasOwn(out, key)) fail(line.no, `${ckp}: duplicate key (the first is on line ${where2.get(ckp)})`);
+      where2.set(ckp, line.no);
+      i++;
+      const v = inline(rest, ckp, line.no);
+      let value2;
+      if (v.scalar) {
+        value2 = v.value;
+        inlineOf = ckp;
+      } else {
+        const next = lines[i];
+        if (next !== void 0 && next.indent > n) value2 = node(next.indent, ckp, depth + 1);
+        else if (next !== void 0 && next.indent === n && isItem(next.text)) value2 = list2(n, ckp, true, depth + 1);
+        else fail(line.no, `${ckp}: no value, and no indented block under it`);
+        inlineOf = null;
+      }
+      Object.defineProperty(out, key, { value: value2, enumerable: true, writable: true, configurable: true });
+    }
+    return out;
+  }
+  function list2(n, kp, atKeyIndent, depth) {
+    enter(depth);
+    const out = [];
+    let inlineOf = null;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.indent < n) break;
+      if (line.indent > n)
+        fail(
+          line.no,
+          inlineOf === null ? "unexpected indentation" : `${inlineOf}: a continued line; a value must fit on one line`
+        );
+      if (!isItem(line.text)) {
+        if (atKeyIndent) break;
+        fail(line.no, "expected a list item here");
+      }
+      const ikp = itemPath(kp, out.length);
+      where2.set(ikp, line.no);
+      const spaces = spacesAt(line.text, 1);
+      const content = line.text.slice(1 + spaces);
+      if (content.startsWith("	")) fail(line.no, "a tab outside quotes; use spaces");
+      if (content === "" || content.startsWith("#")) {
+        i++;
+        const next = lines[i];
+        if (next === void 0 || next.indent <= n) fail(line.no, `${ikp}: no value, and no indented block under it`);
+        out.push(node(next.indent, ikp, depth + 1));
+        inlineOf = null;
+      } else if (isItem(content) || splitKey(content, line.no) !== null) {
+        const column = n + 1 + spaces;
+        lines[i] = { no: line.no, indent: column, text: content };
+        out.push(node(column, ikp, depth + 1));
+        inlineOf = null;
+      } else {
+        i++;
+        out.push(inline(content, ikp, line.no).value);
+        inlineOf = ikp;
+      }
+    }
+    return out;
+  }
+  const first = lines[0];
+  if (first === void 0) return { value: null, lineOf };
+  where2.set("", first.no);
+  let value;
+  if (!isItem(first.text) && splitKey(first.text, first.no) === null) {
+    i = 1;
+    value = inline(first.text, "", first.no).value;
+    if (i < lines.length) fail(lines[i].no, "a continued line; a value must fit on one line");
+  } else {
+    value = node(first.indent, "", 1);
+    if (i < lines.length) fail(lines[i].no, "unexpected indentation");
+  }
+  return { value, lineOf };
+}
+
+// ../../packages/eval-core/src/policy.ts
+var POLICY_FILE = ".formyl/policy.yml";
+var EXCEPTION_MAX_DAYS = 90;
+var ALLOWS = ["not_proven", "worse", "missing"];
+var ROOT_KEYS = ["version", "mode", "limits", "exceptions"];
+var LIMIT_KEYS = ["scorer", "metric", "max_loss", "max_increase"];
+var EXCEPTION_KEYS = ["scorer", "metric", "allow", "reason", "expires"];
+var isMap = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+var has = (m, key) => Object.hasOwn(m, key);
+function kind(v) {
+  if (v === null) return "no value";
+  if (typeof v === "string") return "text";
+  if (typeof v === "number") return "a number";
+  if (typeof v === "boolean") return "true or false";
+  if (Array.isArray(v)) return "a list";
+  return "a map";
+}
+function isBlank(s) {
+  for (const c of s) if (c !== " " && c !== "	" && c !== "\n" && c !== "\r") return false;
+  return true;
+}
+var DATE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/;
+function isDate(s) {
+  const m = DATE.exec(s);
+  if (!m) return false;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+  return y >= 1 && days !== void 0 && d >= 1 && d <= days;
+}
+var describeTarget = (t) => "scorer" in t ? `scorer "${t.scorer}"` : `metric "${t.metric}"`;
+var sameTarget = (a, b) => "scorer" in a ? "scorer" in b && a.scorer === b.scorer : "metric" in b && a.metric === b.metric;
+function validatePolicy(raw, path, lineOf = () => null) {
+  const fail = (kp, problem) => {
+    throw new PolicyError(path, lineOf(kp), problem);
+  };
+  const checkKeys = (m, kp, known, takes) => {
+    const unknown = Object.keys(m).filter((k) => !known.includes(k)).map((k) => ({ k, line: lineOf(keyPath(kp, k)) ?? Number.POSITIVE_INFINITY })).sort((a, b) => a.line - b.line)[0];
+    if (unknown) fail(keyPath(kp, unknown.k), `${keyPath(kp, unknown.k)} is an unknown key; ${takes}`);
+  };
+  const text = (m, kp, key) => {
+    const v = m[key];
+    const at2 = keyPath(kp, key);
+    if (typeof v !== "string") return fail(at2, `${at2} must be text, not ${kind(v)}`);
+    if (isBlank(v)) return fail(at2, `${at2} must not be blank`);
+    return v;
+  };
+  const target = (m, kp) => {
+    if (has(m, "scorer") && has(m, "metric")) fail(kp, `${kp} names both a scorer and a metric; name one`);
+    if (has(m, "scorer")) return { scorer: text(m, kp, "scorer") };
+    if (has(m, "metric")) return { metric: text(m, kp, "metric") };
+    return fail(kp, `${kp} names no scorer or metric`);
+  };
+  const list2 = (key) => {
+    if (!has(root, key)) return [];
+    const v = root[key];
+    if (!Array.isArray(v)) return fail(key, `${key} must be a list`);
+    return v;
+  };
+  if (raw === null || raw === void 0) throw new PolicyError(path, null, "the file is empty; it needs version: 1");
+  if (!isMap(raw)) return fail("", `the file must hold keys, such as version: 1, not ${kind(raw)}`);
+  const root = raw;
+  checkKeys(root, "", ROOT_KEYS, "the file takes version, mode, limits and exceptions");
+  if (!has(root, "version")) fail("", "version is missing; the file needs version: 1");
+  if (root.version !== 1) fail("version", "version must be 1, the only version formyl reads");
+  const mode = has(root, "mode") ? root.mode : "enforce";
+  if (mode !== "enforce" && mode !== "warn") fail("mode", "mode must be enforce or warn");
+  const limits = [];
+  for (const [index, item] of list2("limits").entries()) {
+    const kp = `limits[${index}]`;
+    if (!isMap(item)) fail(kp, `${kp} must be a map, with scorer or metric, and max_loss or max_increase`);
+    const m = item;
+    checkKeys(m, kp, LIMIT_KEYS, "a limit takes scorer or metric, and max_loss or max_increase");
+    const t = target(m, kp);
+    if (has(m, "max_loss") && has(m, "max_increase")) fail(kp, `${kp} has both max_loss and max_increase; give one`);
+    const key = has(m, "max_loss") ? "max_loss" : has(m, "max_increase") ? "max_increase" : null;
+    if (key === null) return fail(kp, `${kp} has no max_loss or max_increase`);
+    const bound = m[key];
+    if (typeof bound !== "number") fail(`${kp}.${key}`, `${kp}.${key} must be a number, not ${kind(bound)}`);
+    if (bound < 0) fail(`${kp}.${key}`, `${kp}.${key} must be 0 or more`);
+    const first = limits.findIndex((l) => sameTarget(l, t));
+    if (first !== -1) fail(kp, `${kp} is a second limit on ${describeTarget(t)}, after limits[${first}]`);
+    const by = key === "max_loss" ? { maxLoss: bound } : { maxIncrease: bound };
+    limits.push({ ...t, ...by, line: lineOf(kp) });
+  }
+  const exceptions = [];
+  for (const [index, item] of list2("exceptions").entries()) {
+    const kp = `exceptions[${index}]`;
+    if (!isMap(item)) fail(kp, `${kp} must be a map, with scorer or metric, allow, reason and expires`);
+    const m = item;
+    checkKeys(m, kp, EXCEPTION_KEYS, "an exception takes scorer or metric, allow, reason and expires");
+    const t = target(m, kp);
+    if (!has(m, "allow")) fail(kp, `${kp}.allow is missing`);
+    const allow = m.allow;
+    if (!ALLOWS.includes(allow)) fail(`${kp}.allow`, `${kp}.allow must be not_proven, worse or missing`);
+    if (!has(m, "reason")) fail(kp, `${kp}.reason is missing`);
+    const reason = text(m, kp, "reason");
+    if (!has(m, "expires")) fail(kp, `${kp}.expires is missing`);
+    const expires = m.expires;
+    if (typeof expires !== "string" || !isDate(expires))
+      fail(`${kp}.expires`, `${kp}.expires must be a date, YYYY-MM-DD`);
+    const first = exceptions.findIndex((e) => sameTarget(e, t) && e.allow === allow);
+    if (first !== -1)
+      fail(kp, `${kp} is a second exception allowing ${allow} for ${describeTarget(t)}, after exceptions[${first}]`);
+    exceptions.push({
+      ...t,
+      allow,
+      reason,
+      expires,
+      line: lineOf(kp)
+    });
+  }
+  return { version: 1, mode, limits, exceptions, path };
+}
+function parsePolicy(text, path) {
+  const { value, lineOf } = parseYamlSubset(text, path);
+  return validatePolicy(value, path, lineOf);
+}
+var DAY_MS = 864e5;
+var dayOf = (date) => Date.parse(`${date}T00:00:00Z`) / DAY_MS;
+function exceptionState(e, today) {
+  if (!isDate(today)) throw new Error(`today must be a date, YYYY-MM-DD, not "${today}"`);
+  if (!isDate(e.expires)) throw new Error(`an exception's expires must be a date, YYYY-MM-DD, not "${e.expires}"`);
+  const ahead = dayOf(e.expires) - dayOf(today);
+  if (ahead < 0) return "expired";
+  if (ahead > EXCEPTION_MAX_DAYS) return "too_long";
+  return "in_force";
+}
+var NOT_A_REPOSITORY = /^fatal: not a git repository \(or any (?:of the parent directories|parent up to mount point)/;
+function gitRoot(cwd, env) {
+  return new Promise((done, failed) => {
+    execFile2(
+      "git",
+      ["rev-parse", "--show-toplevel"],
+      { cwd, env: { ...env, LC_ALL: "C" }, timeout: 5e3 },
+      (error, stdout, stderr) => {
+        const out = stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
+        if (!error && out !== "") return done(out);
+        if (error?.code === 128 && NOT_A_REPOSITORY.test(stderr)) return done(null);
+        const why = stderr.split("\n")[0] || (error?.killed ? "timed out" : String(error?.code ?? "no answer"));
+        failed(new PolicyError(POLICY_FILE, null, `can't find the repository's root (git: ${why})`));
+      }
+    );
+  });
+}
+async function findPolicy(cwd, env) {
+  const start = resolve(cwd);
+  const top = await gitRoot(start, env) ?? start;
+  const root = await realpath(top).catch(() => top);
+  const file = join2(root, POLICY_FILE);
+  const refuse = (problem) => {
+    throw new PolicyError(POLICY_FILE, null, problem);
+  };
+  const code2 = (e) => e.code ?? e.message;
+  try {
+    await lstat(file);
+  } catch (e) {
+    if (code2(e) === "ENOENT" || code2(e) === "ENOTDIR") return null;
+    refuse(`can't be read (${code2(e)})`);
+  }
+  const real = await realpath(file).catch((e) => refuse(`can't be read (${code2(e)})`));
+  const inside = relative(root, real);
+  if (inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside))
+    refuse("links outside the repository; the policy file must be in it");
+  const handle = await open2(real, "r").catch((e) => refuse(`can't be read (${code2(e)})`));
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) refuse("isn't a regular file");
+    if (info.size > MAX_BYTES) refuse(TOO_LARGE);
+    const buffer = Buffer.alloc(MAX_BYTES + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length > MAX_BYTES) refuse(TOO_LARGE);
+    let text;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, length));
+    } catch {
+      return refuse("isn't UTF-8 text");
+    }
+    return { path: POLICY_FILE, text };
+  } finally {
+    await handle.close();
+  }
+}
+async function readPolicy(cwd, env) {
+  try {
+    const found = await findPolicy(cwd, env);
+    return found === null ? null : parsePolicy(found.text, found.path);
+  } catch (e) {
+    if (e instanceof PolicyError) return e;
+    throw e;
+  }
+}
+
+// ../../packages/eval-core/src/terminal.ts
+var UNSAFE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
+var hex4 = (unit) => unit.toString(16).padStart(4, "0");
+function terminalText(text) {
+  return text.replace(UNSAFE, (c) => {
+    const cp = c.codePointAt(0) ?? 0;
+    return cp > 65535 ? `\\u{${cp.toString(16)}}` : `\\u${hex4(cp)}`;
+  });
+}
+function terminalLines(text) {
+  return text.split("\n").map(terminalText).join("\n");
+}
+
 // ../../packages/eval-core/src/words.ts
 var signed = (n) => n === null || n === void 0 ? "\u2013" : `${n > 0 ? "+" : n < 0 ? "\u2212" : ""}${fmt(Math.abs(n))}`;
 function fmt(n) {
@@ -1366,9 +1929,12 @@ async function waitForScores(api, q, log) {
     await api.pause(SCORES_POLL_MS, q.signal);
   }
 }
+var onlyScorers = (names, limited = []) => names.some((n) => limited.includes(n)) ? `only the scorers named with --scorer or limited in ${POLICY_FILE} (${names.join(", ")})` : `only the scorers named with --scorer (${names.join(", ")})`;
 async function fetchComparison(api, q, log) {
+  const only = (names) => onlyScorers(names, q.limited ?? []);
   const query = { baseline: q.baseline, candidate: [q.candidate] };
-  const narrowed = [];
+  let narrowed = [];
+  let unknownDropped = false;
   for (; ; ) {
     const r = await api.send(
       "comparing with the baseline",
@@ -1384,15 +1950,31 @@ async function fetchComparison(api, q, log) {
           ...query.metrics === "none" ? { metricsNone: true } : {}
         }
       };
-    const body = r.body;
+    const body = r.body ?? {};
     const can = body.narrowWith ?? [];
     const tooBig = body.error === "comparison_too_large" || body.error === "too_many_metrics";
-    if (tooBig && narrowed.length === 0) {
-      if (can.includes("scorer") && q.named.length > 0) {
-        query.scorer = q.named;
-        narrowed.push(`only the scorers named with --scorer (${q.named.join(", ")})`);
+    const unknown = (Array.isArray(body.scorers) ? body.scorers : []).map(String);
+    if (body.error === "unknown_scorer" && query.scorer && unknown.length > 0 && !unknownDropped) {
+      unknownDropped = true;
+      const asked = query.scorer;
+      const kept = asked.filter((n) => !unknown.includes(n));
+      narrowed = narrowed.filter((x) => x !== only(asked));
+      if (kept.length > 0) {
+        query.scorer = kept;
+        narrowed.unshift(only(kept));
+      } else delete query.scorer;
+      if (narrowed.length > 0) {
+        log(`neither run has ${unknown.join(", ")}; asking again ${narrowed.join(", ")}`);
+        continue;
       }
-      if (can.includes("metrics=none")) {
+    }
+    if (tooBig && narrowed.length === 0) {
+      const plan = planNarrowing({ named: q.named, keepMetrics: q.keepMetrics ?? [], can });
+      if (plan.scorers) {
+        query.scorer = plan.scorers;
+        narrowed.push(only(plan.scorers));
+      }
+      if (plan.metricsNone) {
         query.metrics = "none";
         narrowed.push("without the outputs' metrics (agent_error_rate stays)");
       }
@@ -1400,18 +1982,29 @@ async function fetchComparison(api, q, log) {
         log(`the comparison is over api's limit (${body.error}); asking again ${narrowed.join(", ")}`);
         continue;
       }
+      if (plan.refusal) throw new ApiError(`comparing with the baseline: ${terminalText(plan.refusal)}`, 422, body);
     }
     const what = narrowed.length > 0 ? "comparing with the baseline, narrowed" : "comparing with the baseline";
-    throw new ApiError(describeRefusal(what, 422, body), 422, body);
+    throw new ApiError(describeRefusal(what, 422, r.body), 422, r.body);
   }
 }
 var isNamed2 = (s, named2) => named2.includes(s.scorer.name) || named2.some((n) => n.toLowerCase() === s.scorer.id.toLowerCase());
 function gate(c, named2, opts = {}) {
   const reasons = [];
   const notes = [];
-  const uncompared = (why) => {
-    if (opts.allowUncompared) notes.push(`${why} (passed: ${opts.allowUncomparedName ?? "--allow-uncompared"})`);
-    else reasons.push(`${why}: the gate can't judge it`);
+  const failures = [];
+  const fail = (reason, failure) => {
+    reasons.push(reason);
+    failures.push(failure);
+  };
+  const uncompared = (name, why, kind2, canonical = name) => {
+    const allowed = typeof opts.allowUncompared === "function" ? opts.allowUncompared(name) : opts.allowUncompared ?? false;
+    if (allowed) notes.push(`${why} (passed: ${opts.allowUncomparedName ?? "--allow-uncompared"})`);
+    else
+      fail(`${why}: the gate can't judge it`, {
+        target: kind2 === "no_error_rate" ? null : { scorer: canonical },
+        kind: kind2
+      });
   };
   for (const name of named2) {
     const scorers = c.scorers.filter((s) => isNamed2(s, [name]));
@@ -1419,35 +2012,55 @@ function gate(c, named2, opts = {}) {
     const lacking = opts.missing?.find(
       (m) => m.scorer.name === name || m.scorer.id.toLowerCase() === name.toLowerCase()
     );
+    const canonical = (both ?? scorers[0])?.scorer.name ?? lacking?.scorer.name ?? name;
     if (lacking && lacking.missing > 0)
-      uncompared(`${name}: ${lacking.missing} of this run's ${lacking.ok} ok outputs have no score from it`);
+      uncompared(
+        name,
+        `${name}: ${lacking.missing} of this run's ${lacking.ok} ok outputs have no score from it`,
+        "missing",
+        canonical
+      );
     if (!both) {
       const where2 = new Set(scorers.map((s) => s.presentIn));
       uncompared(
-        where2.has("candidate") ? `${name} is not compared: the baseline has no scorer of this definition (a changed scorer is a new scorer)` : where2.has("baseline") ? `${name} is not compared: this run has no scorer of this definition` : `${name} is not compared: neither run has it`
+        name,
+        where2.has("candidate") ? `${name} is not compared: the baseline has no scorer of this definition (a changed scorer is a new scorer)` : where2.has("baseline") ? `${name} is not compared: this run has no scorer of this definition` : `${name} is not compared: neither run has it`,
+        "not_judged",
+        canonical
       );
       continue;
     }
     const v = both.verdict;
     if (!v) {
       if (both.valueType === "label") notes.push(`${name} is a label scorer: compared by counts, with no verdict`);
-      else uncompared(`${name} has no verdict`);
-    } else if (v.kind === "worse") reasons.push(`${both.scorer.name} is worse: ${describeVerdict(v)}`);
+      else uncompared(name, `${name} has no verdict`, "not_judged", canonical);
+    } else if (v.kind === "worse")
+      fail(`${both.scorer.name} is worse: ${describeVerdict(v)}`, {
+        target: { scorer: both.scorer.name },
+        kind: "worse"
+      });
     else if (v.kind === "too_few") {
       if (c.cases.matched >= MIN_CASES)
         uncompared(
-          `${both.scorer.name}: too few cases to tell (${v.n} compared of ${c.cases.matched} matched; the rest lack usable scores in a run: ${both.missing} missing, ${both.errored} errored, both runs together)`
+          name,
+          `${both.scorer.name}: too few cases to tell (${v.n} compared of ${c.cases.matched} matched; the rest lack usable scores in a run: ${both.missing} missing, ${both.errored} errored, both runs together)`,
+          "missing",
+          canonical
         );
       else
         notes.push(`${both.scorer.name}: too few cases to tell (${c.cases.matched} matched, fewer than ${MIN_CASES})`);
     } else if (v.kind === "within_noise") notes.push(`${both.scorer.name} is within noise: ${describeVerdict(v)}`);
   }
   const errors = c.metrics.find((m) => m.builtIn && m.metric === "agent_error_rate");
-  if (!errors?.verdict) uncompared("agent_error_rate is not in the comparison");
+  if (!errors?.verdict) uncompared("agent_error_rate", "agent_error_rate is not in the comparison", "no_error_rate");
   else if (errors.verdict.kind === "worse")
-    reasons.push(`agent_error_rate is worse (the agent failed more often): ${describeVerdict(errors.verdict)}`);
-  return { failed: reasons.length > 0, reasons, notes };
+    fail(`agent_error_rate is worse (the agent failed more often): ${describeVerdict(errors.verdict)}`, {
+      target: { metric: "agent_error_rate" },
+      kind: "worse"
+    });
+  return { failed: reasons.length > 0, reasons, notes, failures };
 }
+var todayUtc = (now = Date.now()) => new Date(now).toISOString().slice(0, 10);
 async function compareWithBaseline(api, q, log) {
   let info;
   if (q.baseline.kind === "run") {
@@ -1481,28 +2094,681 @@ async function compareWithBaseline(api, q, log) {
     },
     log
   );
-  const onRun = q.scorers.filter((s) => isNamed(s, q.named));
+  const policy = q.policy ?? null;
+  const limited = limitedNames(policy instanceof PolicyError ? null : policy);
+  const judged2 = [...q.named];
+  for (const name of limited.scorers)
+    if (!judged2.some((n) => n === name || q.scorers.some((s) => isNamed(s, [n]) && isNamed(s, [name]))))
+      judged2.push(name);
+  const onRun = q.scorers.filter((s) => isNamed(s, judged2));
   const missing = await missingScores(api, q.runId, onRun);
   const fetched = await fetchComparison(
     api,
-    { baseline: info.id, candidate: q.runId, named: q.named, ...signal ? { signal } : {} },
+    {
+      baseline: info.id,
+      candidate: q.runId,
+      named: judged2,
+      keepMetrics: limited.metrics.filter((m) => m !== "agent_error_rate"),
+      limited: limited.scorers,
+      ...signal ? { signal } : {}
+    },
     log
   );
   const candidate = fetched.comparison.candidates[0];
   if (!candidate) throw new FormylError("comparing with the baseline: the answer has no candidate");
+  const decision = decide(candidate, {
+    named: q.named,
+    policy,
+    missing,
+    today: q.today ?? todayUtc(),
+    ...q.unsent ? { unsent: q.unsent } : {},
+    ...q.allowUncompared ? { allowUncompared: true } : {},
+    ...q.allowUncomparedName ? { allowUncomparedName: q.allowUncomparedName } : {}
+  });
   return {
     found: true,
     baseline: info,
     comparison: fetched.comparison,
     narrowed: fetched.narrowed,
     url: comparisonUrl(q.consoleUrl, q.project, info.id, [q.runId], fetched.narrowedTo, q.workspace),
-    gate: gate(candidate, q.named, {
-      missing,
-      ...q.allowUncompared ? { allowUncompared: true } : {},
-      ...q.allowUncomparedName ? { allowUncomparedName: q.allowUncomparedName } : {}
-    })
+    missing,
+    gate: decision.gate,
+    decision,
+    judged: judged2,
+    limited: limited.scorers
   };
 }
+
+// ../../packages/eval-core/src/decide.ts
+var POLICY_CHANGED = `This changes ${POLICY_FILE}'s limits; they apply after merge.`;
+var LIMITS_NOT_TESTED = "Limits not tested: there's no baseline of this dataset version yet. This pull request can merge; the check is gray, not green.";
+var matches = (s, name) => s.scorer.name === name || s.scorer.id.toLowerCase() === name.toLowerCase();
+var nameOf = (t) => "scorer" in t ? t.scorer : t.metric;
+var count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+function limitedNames(policy) {
+  const scorers = [];
+  const metrics = [];
+  for (const l of policy?.limits ?? [])
+    if ("scorer" in l) scorers.push(l.scorer);
+    else metrics.push(l.metric);
+  return { scorers, metrics };
+}
+function judged(target, limit, direction, points, v) {
+  const base = { target, limit, direction, points };
+  if (v === void 0) return { ...base, proven: false, why: "missing", bound: null, mean: null, n: 0 };
+  if (v === null) return { ...base, proven: false, why: "no_verdict", bound: null, mean: null, n: 0 };
+  const bound = direction === "higher_is_better" ? v.low : v.high;
+  const seen = { bound, mean: v.mean, n: v.n };
+  if (v.kind === "too_few" || v.n < MIN_CASES) return { ...base, proven: false, why: "too_few", ...seen };
+  if (bound === null) return { ...base, proven: false, why: "no_verdict", ...seen };
+  const proven = direction === "higher_is_better" ? bound > -limit : bound < limit;
+  return { ...base, proven, why: proven ? "within" : "outside", ...seen };
+}
+function judgeLimits(c, limits) {
+  return limits.map((l) => {
+    const limit = "maxLoss" in l ? l.maxLoss : l.maxIncrease;
+    if ("scorer" in l) {
+      const scorers = c.scorers.filter((s2) => matches(s2, l.scorer));
+      const both = scorers.find((s2) => s2.presentIn === "both");
+      const s = both ?? scorers[0];
+      const target = { scorer: s?.scorer.name ?? l.scorer };
+      return judged(target, limit, "higher_is_better", s?.valueType === "boolean", both ? both.verdict : void 0);
+    }
+    const m = c.metrics.find((x) => x.metric === l.metric);
+    const direction = m?.direction ?? ("maxIncrease" in l ? "lower_is_better" : "higher_is_better");
+    return judged({ metric: l.metric }, limit, direction, false, m?.presentIn === "both" ? m.verdict : void 0);
+  });
+}
+function digitsOf(x, points, digits) {
+  const a = Math.abs(x);
+  if (points) return a.toFixed(digits);
+  if (a === 0) return "0";
+  if (a >= 10 ** digits) return a.toFixed(0);
+  return String(Number(a.toPrecision(digits)));
+}
+var withSign = (x, text) => Number(text) === 0 ? text : `${x > 0 ? "+" : "\u2212"}${text}`;
+function boundText(bound, edge, points) {
+  const scale = points ? 100 : 1;
+  const start = points ? 1 : 3;
+  let digits = start;
+  while (digits < start + 8 && bound !== edge && withSign(bound, digitsOf(bound * scale, points, digits)) === withSign(edge, digitsOf(edge * scale, points, digits)))
+    digits++;
+  return withSign(bound, digitsOf(bound * scale, points, digits));
+}
+function renderLimit(l) {
+  const name = nameOf(l.target);
+  if (l.why === "missing") return `${name}: limit not proven, not in both runs.`;
+  if (l.why === "too_few") return `${name}: limit not proven, too few cases (${l.n} of the ${MIN_CASES} needed).`;
+  if (l.why === "no_verdict" || l.bound === null) return `${name}: limit not proven, no verdict to judge it by.`;
+  const higher = l.direction === "higher_is_better";
+  const edge = higher ? -l.limit : l.limit;
+  const scale = l.points ? 100 : 1;
+  const limitText = withSign(edge, fmt(l.limit * scale));
+  const estimate = l.mean === null ? "\u2013" : withSign(l.mean, digitsOf(l.mean * scale, l.points, l.points ? 1 : 3));
+  const at2 = `At worst ${boundText(l.bound, edge, l.points)}${l.points ? " points" : ""} against a limit of ${limitText} (estimate ${estimate}, ${count(l.n, "case")}).`;
+  if (l.proven) return `${name}: within your limit. ${at2}`;
+  const inside = l.mean !== null && (higher ? l.mean > edge : l.mean < edge);
+  return `${name}: limit not proven. ${at2} ${inside ? "More cases would narrow this." : "The estimate itself is on or outside the limit."}`;
+}
+function renderLimits(limits) {
+  return limits.map(renderLimit);
+}
+function policyProblem(c, policy, today) {
+  if (c) {
+    const limitedScorer = [];
+    for (const [i, l] of policy.limits.entries()) {
+      const at2 = (key, problem) => new PolicyError(policy.path, l.line, `limits[${i}].${key}: ${problem}`);
+      if ("scorer" in l) {
+        const scorers = c.scorers.filter((s2) => matches(s2, l.scorer));
+        const s = scorers.find((x) => x.presentIn === "both") ?? scorers[0];
+        if (!s) return at2("scorer", `neither run has a scorer "${l.scorer}"`);
+        const earlier = limitedScorer.findIndex((x) => x?.scorer.id === s.scorer.id);
+        limitedScorer.push(s);
+        if (earlier !== -1)
+          return new PolicyError(
+            policy.path,
+            l.line,
+            `limits[${i}] is a second limit on scorer "${s.scorer.name}", after limits[${earlier}]`
+          );
+        if (s.valueType === "label")
+          return at2("scorer", `${s.scorer.name} is a label scorer, which has no interval to judge a limit by`);
+        if ("maxIncrease" in l) return at2("max_increase", "a scorer takes max_loss, the most it may lose");
+        continue;
+      }
+      limitedScorer.push(void 0);
+      const m = c.metrics.find((x) => x.metric === l.metric);
+      if (!m && l.metric !== "agent_error_rate") return at2("metric", `neither run has a metric "${l.metric}"`);
+      const direction = m?.direction ?? "lower_is_better";
+      if (direction === "lower_is_better" && "maxLoss" in l)
+        return at2("max_loss", `${l.metric} is lower is better, so it takes max_increase, the most it may rise`);
+      if (direction === "higher_is_better" && "maxIncrease" in l)
+        return at2("max_increase", `${l.metric} is higher is better, so it takes max_loss, the most it may lose`);
+    }
+  }
+  for (const [i, e] of policy.exceptions.entries())
+    if (exceptionState(e, today) === "too_long")
+      return new PolicyError(
+        policy.path,
+        e.line,
+        `exceptions[${i}].expires: ${e.expires} is more than ${EXCEPTION_MAX_DAYS} days after ${today}; an exception lasts at most ${EXCEPTION_MAX_DAYS} days`
+      );
+  return null;
+}
+var errorOf = (e) => ({ message: e.message, path: e.path, line: e.line });
+var ALLOW_WORDS = {
+  not_proven: "limit not proven",
+  worse: "worse",
+  missing: "missing scores"
+};
+var describeException = (e, path) => `${nameOf(e)}, ${ALLOW_WORDS[e.allow]} (${path}${e.line === null ? "" : ` line ${e.line}`})`;
+var exceptionTarget = (e) => "scorer" in e ? { scorer: e.scorer } : { metric: e.metric };
+var ALLOWS2 = {
+  not_proven: ["not_proven"],
+  worse: ["worse"],
+  missing: ["missing", "not_judged"]
+};
+function covers(c, e, f, limited) {
+  if (!f.target) return false;
+  const kinds = e.allow === "not_proven" && limited(f.target) ? [...ALLOWS2.not_proven, ...ALLOWS2.missing] : ALLOWS2[e.allow];
+  if (!kinds.includes(f.kind)) return false;
+  if ("metric" in e) return "metric" in f.target && f.target.metric === e.metric;
+  if (!("scorer" in f.target)) return false;
+  const name = f.target.scorer;
+  return name === e.scorer || c.scorers.some((s) => s.scorer.name === name && matches(s, e.scorer));
+}
+var unsentFailure = (n) => ({
+  target: null,
+  kind: "unsent",
+  text: `${count(n, "value")} the command wrote could not be sent`
+});
+var expiredFailure = (e, path) => ({
+  target: exceptionTarget(e),
+  kind: "expired",
+  text: `Expired exception: ${describeException(e, path)}, expired on ${e.expires}; renew it or remove it`
+});
+var notAccepted = (by, path) => `Not accepted by @${by}: an error in ${path} can't be accepted; fix the file.`;
+function colourOf(failures, excepted, q) {
+  if (failures.length > 0) {
+    if (q.warn) return { colour: "gray", why: "warn_mode", acceptedBy: null };
+    if (q.acceptedBy) return { colour: "gray", why: "accepted", acceptedBy: q.acceptedBy };
+    return { colour: "red", why: "failed", acceptedBy: null };
+  }
+  if (excepted > 0) return { colour: "gray", why: "exception", acceptedBy: null };
+  return { colour: q.green === "no_baseline" ? "gray" : "green", why: q.green, acceptedBy: null };
+}
+var warnLine = (path) => `Warn mode: ${path} sets mode: warn, so what failed is a warning and the check is gray, not green.`;
+function decide(c, q) {
+  const unsent = q.unsent ?? 0;
+  const allow = q.allowUncompared ?? false;
+  const gateOpts = {
+    ...q.missing ? { missing: q.missing } : {},
+    ...q.allowUncomparedName ? { allowUncomparedName: q.allowUncomparedName } : {}
+  };
+  const changed = q.policyChanged ? [POLICY_CHANGED] : [];
+  const problem = q.policy instanceof PolicyError ? q.policy : q.policy && policyProblem(c, q.policy, q.today);
+  if (problem) {
+    const g2 = gate(c, q.named, { ...gateOpts, allowUncompared: allow });
+    return {
+      colour: "red",
+      why: "policy_error",
+      gate: g2,
+      limits: [],
+      failures: [
+        ...g2.failures.map((f, i) => ({ ...f, text: g2.reasons[i] ?? "" })),
+        ...unsent > 0 ? [unsentFailure(unsent)] : []
+      ],
+      excepted: [],
+      expired: [],
+      unused: [],
+      acceptedBy: null,
+      error: errorOf(problem),
+      policyPath: problem.path,
+      notes: [...q.acceptedBy ? [notAccepted(q.acceptedBy, problem.path)] : [], ...changed]
+    };
+  }
+  const policy = q.policy instanceof PolicyError ? null : q.policy;
+  const path = policy?.path ?? POLICY_FILE;
+  const limited = limitedNames(policy);
+  const same = (a, b) => a === b || c.scorers.some((s) => matches(s, a) && matches(s, b));
+  const named2 = [...q.named];
+  for (const l of limited.scorers) if (!named2.some((n) => same(n, l))) named2.push(l);
+  const isLimited = (name) => name === "agent_error_rate" ? limited.metrics.includes("agent_error_rate") : limited.scorers.some((l) => same(l, name));
+  const g = gate(c, named2, { ...gateOpts, allowUncompared: (name) => allow && !isLimited(name) });
+  const isLimitedTarget = (t) => "scorer" in t ? limited.scorers.some((l) => same(l, t.scorer)) : limited.metrics.includes(t.metric);
+  const limits = judgeLimits(c, policy?.limits ?? []);
+  const raw = g.failures.map((f, i) => ({ ...f, text: g.reasons[i] ?? "" }));
+  for (const name of limited.metrics) {
+    const v = c.metrics.find((m) => m.metric === name && m.presentIn === "both")?.verdict;
+    if (name !== "agent_error_rate" && v?.kind === "worse")
+      raw.push({ target: { metric: name }, kind: "worse", text: `${name} is worse: ${describeVerdict(v)}` });
+  }
+  for (const l of limits) if (!l.proven) raw.push({ target: l.target, kind: "not_proven", text: renderLimit(l) });
+  const exceptions = policy?.exceptions ?? [];
+  const expired = exceptions.filter((e) => exceptionState(e, q.today) === "expired");
+  const inForce = exceptions.filter((e) => exceptionState(e, q.today) === "in_force");
+  const excepted = [];
+  const failures = [];
+  for (const f of raw) {
+    const e = inForce.find((x) => covers(c, x, f, isLimitedTarget));
+    if (e) excepted.push({ exception: e, failure: f });
+    else failures.push(f);
+  }
+  for (const e of expired) failures.push(expiredFailure(e, path));
+  if (unsent > 0) failures.push(unsentFailure(unsent));
+  const used = inForce.filter((e) => excepted.some((x) => x.exception === e));
+  const unused = inForce.filter((e) => !used.includes(e));
+  const decided = colourOf(failures, excepted.length, {
+    warn: policy?.mode === "warn",
+    acceptedBy: q.acceptedBy ?? null,
+    green: "passed"
+  });
+  const notes = [
+    ...decided.why === "accepted" ? [`Accepted by @${decided.acceptedBy}, not proven.`] : [],
+    ...used.map((e) => `Passed by an exception: ${describeException(e, path)}, until ${e.expires}: ${e.reason}`),
+    ...unused.map(
+      (e) => `Unused exception: ${describeException(e, path)} matched nothing; remove it if it's no longer needed.`
+    ),
+    ...decided.why === "warn_mode" ? [warnLine(path)] : [],
+    ...changed
+  ];
+  const policyPath = policy?.path ?? null;
+  return { ...decided, gate: g, limits, failures, excepted, expired, unused, error: null, policyPath, notes };
+}
+function decideNoBaseline(q) {
+  const unsent = q.unsent ?? 0;
+  const g = { failed: false, reasons: [], notes: [], failures: [] };
+  const changed = q.policyChanged ? [POLICY_CHANGED] : [];
+  const required2 = q.requireBaseline ? [{ target: null, kind: "no_baseline", text: `${q.none}, and a baseline is required` }] : [];
+  const problem = q.policy instanceof PolicyError ? q.policy : q.policy && policyProblem(null, q.policy, q.today);
+  if (problem)
+    return {
+      colour: "red",
+      why: "policy_error",
+      gate: g,
+      limits: [],
+      failures: [...required2, ...unsent > 0 ? [unsentFailure(unsent)] : []],
+      excepted: [],
+      expired: [],
+      unused: [],
+      acceptedBy: null,
+      error: errorOf(problem),
+      policyPath: problem.path,
+      notes: [...q.acceptedBy ? [notAccepted(q.acceptedBy, problem.path)] : [], ...changed]
+    };
+  const policy = q.policy instanceof PolicyError ? null : q.policy;
+  const path = policy?.path ?? POLICY_FILE;
+  const expired = (policy?.exceptions ?? []).filter((e) => exceptionState(e, q.today) === "expired");
+  const failures = [
+    ...required2,
+    ...expired.map((e) => expiredFailure(e, path)),
+    ...unsent > 0 ? [unsentFailure(unsent)] : []
+  ];
+  const decided = colourOf(failures, 0, {
+    warn: policy?.mode === "warn",
+    acceptedBy: q.acceptedBy ?? null,
+    green: "no_baseline"
+  });
+  const notes = [
+    ...decided.why === "accepted" ? [`Accepted by @${decided.acceptedBy}, not proven.`] : [],
+    ...decided.why === "warn_mode" ? [warnLine(path)] : [],
+    ...decided.colour === "gray" && (policy?.limits.length ?? 0) > 0 ? [LIMITS_NOT_TESTED] : [],
+    ...changed
+  ];
+  const policyPath = policy?.path ?? null;
+  return {
+    ...decided,
+    gate: g,
+    limits: [],
+    failures,
+    excepted: [],
+    expired,
+    unused: [],
+    error: null,
+    policyPath,
+    notes
+  };
+}
+function planNarrowing(q) {
+  const scorers = q.can.includes("scorer") && q.named.length > 0 ? q.named : null;
+  const metricsNone = q.can.includes("metrics=none") && q.keepMetrics.length === 0;
+  const refusal = scorers === null && q.can.includes("metrics=none") && q.keepMetrics.length > 0 ? `the comparison is over api's limit, and leaving out the outputs' metrics would drop ${q.keepMetrics.join(", ")}, which ${POLICY_FILE} limits` : null;
+  return { scorers, metricsNone, refusal };
+}
+var ACCEPTANCE_TEXT_LIMIT = 1e3;
+var ACCEPTANCE_FAILURES_LIMIT = 200;
+function capText(text) {
+  if (text.length <= ACCEPTANCE_TEXT_LIMIT) return text;
+  let end = ACCEPTANCE_TEXT_LIMIT - 1;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 55296 && last <= 56319) end--;
+  return `${text.slice(0, end)}\u2026`;
+}
+function acceptanceOf(d, q) {
+  if (d.colour !== "gray") return null;
+  const why = d.why;
+  const first = d.excepted[0]?.exception;
+  const by = why === "accepted" ? { kind: "label", login: d.acceptedBy ?? "" } : why === "exception" ? { kind: "exception", path: d.policyPath ?? POLICY_FILE, line: first?.line ?? null } : null;
+  const failures = [...d.failures, ...d.excepted.map((x) => x.failure)].slice(0, ACCEPTANCE_FAILURES_LIMIT).map((f) => ({ ...f, text: capText(f.text) }));
+  const body = {
+    why,
+    by,
+    pullRequest: q.pullRequest ?? null,
+    baselineRunId: q.baselineRunId ?? null,
+    failures
+  };
+  const keyed = [
+    q.runId,
+    why,
+    q.pullRequest?.headSha ?? null,
+    by,
+    failures.map((f) => ({ target: f.target, kind: f.kind }))
+  ];
+  const idempotencyKey = createHash("sha256").update(JSON.stringify(keyed), "utf8").digest("hex");
+  return { body, idempotencyKey };
+}
+
+// ../../packages/eval-core/src/acceptances.ts
+var GRAY_WORDS = {
+  accepted: "accepted by the label",
+  exception: "passed by an exception",
+  no_baseline: "no baseline",
+  warn_mode: "warn mode"
+};
+async function recordAcceptance(api, runId, d, q = {}) {
+  const made = acceptanceOf(d, {
+    runId,
+    ...q.pullRequest ? { pullRequest: q.pullRequest } : {},
+    ...q.baselineRunId ? { baselineRunId: q.baselineRunId } : {}
+  });
+  if (!made) return;
+  const log = q.log ?? (() => {
+  });
+  const unrecorded = `this result (gray: ${GRAY_WORDS[made.body.why] ?? made.body.why}) wasn't recorded on the run`;
+  let answer;
+  try {
+    answer = await api.createAcceptance(runId, made.body, made.idempotencyKey, q.signal);
+  } catch (e) {
+    if (!(e instanceof FormylError)) throw e;
+    log(`warning: ${unrecorded}: ${e.message}`);
+    return;
+  }
+  const body = answer.body ?? {};
+  const code2 = typeof body.error === "string" ? body.error : void 0;
+  if (answer.status === 404)
+    log(
+      `note: ${unrecorded}: api answered 404 ${code2 ?? "not_found"}; an api before public-api 1.38.0 doesn't record results that passed without proof`
+    );
+  else if (answer.status === 409)
+    log(
+      `warning: ${unrecorded}: it holds ${typeof body.limit === "number" ? body.limit : "the most"} acceptances, the most a run may (409 ${code2 ?? "too_many_acceptances"})`
+    );
+}
+
+// ../../packages/eval-core/src/outcome.ts
+var OUTCOME_LABELS = {
+  regression: "Regression",
+  not_judged: "Not judged",
+  limit_not_proven: "Limit not proven",
+  low_coverage: "Low coverage",
+  limits_proven: "Limits proven",
+  inconclusive: "Inconclusive",
+  improved: "Improved",
+  no_baseline: "No baseline",
+  skipped: "Skipped"
+};
+var CLI_NAMES = {
+  named: "named with --scorer",
+  allowUncompared: "--allow-uncompared",
+  requireBaseline: "--require-baseline"
+};
+var USABLE_PAIRS = "a usable pair is a matched case with a usable score in both runs";
+var count2 = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+var list = (names) => names.length <= 1 ? names[0] ?? "" : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+var isAre = (names) => names.length === 1 ? "is" : "are";
+var WORD = {
+  worse: "worse",
+  not_judged: "not judged",
+  too_few: "too few cases to tell",
+  within_noise: "within noise",
+  counts: "compared by counts, no verdict (a label scorer)",
+  better: "better"
+};
+var matches2 = (s, name) => s.scorer.name === name || s.scorer.id.toLowerCase() === name.toLowerCase();
+function stateOf(v) {
+  return v.kind === "too_few" ? "too_few" : v.kind;
+}
+function scorerItem(c, name, missing) {
+  const matched = c.cases.matched;
+  const scorers = c.scorers.filter((s) => matches2(s, name));
+  const both = scorers.find((s) => s.presentIn === "both");
+  const lacking = missing.find((m) => m.scorer.name === name || m.scorer.id.toLowerCase() === name.toLowerCase());
+  const why = [];
+  const extra = [];
+  if (lacking && lacking.missing > 0) {
+    why.push(`${lacking.missing} of this run's ${lacking.ok} ok outputs have no score from it`);
+    extra.push(`${lacking.missing} of this run's ${lacking.ok} ok outputs unscored`);
+  }
+  if (!both) {
+    const where2 = new Set(scorers.map((s) => s.presentIn));
+    why.push(
+      where2.has("candidate") ? "the baseline has no scorer of this definition (a changed scorer is a new scorer)" : where2.has("baseline") ? "this run has no scorer of this definition" : "neither run has it"
+    );
+    return { name, state: "not_judged", why, line: `${name}: not compared: ${why.join("; ")}` };
+  }
+  const v = both.verdict;
+  let state;
+  if (v) state = stateOf(v);
+  else if (both.valueType === "label") state = "counts";
+  else {
+    why.push("it has no verdict");
+    state = "not_judged";
+  }
+  if (why.length > 0 && state !== "worse") state = "not_judged";
+  const word = v ? WORD[stateOf(v)] : both.valueType === "label" ? WORD.counts : "no verdict";
+  const parts = [count2(matched, "matched case")];
+  if (v) parts.push(count2(v.n, "usable pair"));
+  if (both.missing || both.errored) {
+    const lost = [both.missing ? `${both.missing} missing` : "", both.errored ? `${both.errored} errored` : ""];
+    extra.push(
+      `${lost.filter(Boolean).join(" and ")} ${both.missing + both.errored === 1 ? "trial score" : "trial scores"}, both runs together`
+    );
+  }
+  return {
+    name: both.scorer.name,
+    state,
+    why,
+    line: `${both.scorer.name}: ${word}; ${[...parts, ...extra].join(", ")}`,
+    ...v ? { pairs: v.n } : {}
+  };
+}
+function metricItem(c, name) {
+  const builtIn = name === "agent_error_rate";
+  const ms = c.metrics.filter((x) => x.metric === name && x.builtIn === builtIn);
+  const m = builtIn ? ms[0] : ms.find((x) => x.presentIn === "both");
+  if (!m?.verdict) {
+    const why = [
+      builtIn ? "it is not in the comparison" : m ? "it has no verdict" : ms.some((x) => x.presentIn === "candidate") ? "only this run has it" : ms.some((x) => x.presentIn === "baseline") ? "only the baseline has it" : "neither run has it"
+    ];
+    return { name, state: "not_judged", why, line: `${name}: not compared: ${why[0]}` };
+  }
+  const v = m.verdict;
+  return {
+    name,
+    state: stateOf(v),
+    why: [],
+    line: `${name}: ${WORD[stateOf(v)]}; ${count2(c.cases.matched, "matched case")}, ${count2(v.n, "usable pair")}`,
+    pairs: v.n
+  };
+}
+var targetName = (t) => "scorer" in t ? t.scorer : t.metric;
+function decisionLines(d) {
+  return [
+    ...d.error ? [d.error.message] : [],
+    ...d.failures.filter((f) => f.kind === "expired" || f.kind === "unsent").map((f) => f.text),
+    ...d.notes
+  ];
+}
+function decisionWhy(d, why, outcomeFails, instead) {
+  if (d.why === "policy_error")
+    return `An error in ${d.error?.path ?? POLICY_FILE} fails the check, whatever formyl compared.`;
+  if (d.colour === "red" && !outcomeFails) return instead;
+  return why;
+}
+function explainComparison(c, named2, decision, opts = {}) {
+  const names = opts.names ?? CLI_NAMES;
+  const matched = c.cases.matched;
+  const gateFailed = decision.gate.failed;
+  const same = (a, b) => a === b || c.scorers.some((s) => matches2(s, a) && matches2(s, b));
+  const judgedNames = [];
+  const limitedScorers = decision.limits.flatMap((l) => "scorer" in l.target ? [l.target.scorer] : []);
+  for (const n of [...named2, ...limitedScorers]) if (!judgedNames.some((x) => same(x, n))) judgedNames.push(n);
+  const isLimited = (i) => limitedScorers.some((n) => same(n, i.name));
+  const scorers = judgedNames.map((n) => scorerItem(c, n, opts.missing ?? []));
+  const errorRate = metricItem(c, "agent_error_rate");
+  const limitedMetrics = [
+    ...new Set(decision.limits.flatMap((l) => "metric" in l.target ? [l.target.metric] : []))
+  ].filter((n) => n !== "agent_error_rate");
+  const metrics = limitedMetrics.map((n) => metricItem(c, n));
+  const all = [...scorers, errorRate];
+  const judged2 = scorers.length > 0 ? scorers : [errorRate];
+  const having = (items, ...states) => items.filter((i) => states.includes(i.state));
+  const compared = "formyl compared this run with the baseline";
+  const allow = names.allowUncompared;
+  const limited = decision.limits.length > 0;
+  const unproven = decision.limits.filter((l) => !l.proven);
+  let outcome2;
+  let headline;
+  let why;
+  const worse = [...having(all, "worse"), ...having(metrics, "worse")];
+  const unjudged = having(all, "not_judged");
+  const few = having(judged2, "too_few");
+  const noise = having(judged2, "within_noise");
+  const counts = having(judged2, "counts");
+  if (worse.length > 0) {
+    outcome2 = "regression";
+    const ns = worse.map((i) => i.name);
+    headline = `${compared}, and ${list(ns)} ${isAre(ns)} worse, by more than noise.`;
+    why = limited ? `A worse verdict for a scorer ${names.named}, for a score limited in ${POLICY_FILE}, or for agent_error_rate, fails the check.` : `A worse verdict for a scorer ${names.named}, or for agent_error_rate, fails the check.`;
+  } else if (unjudged.length > 0 && (gateFailed || unproven.length === 0)) {
+    outcome2 = "not_judged";
+    headline = `${compared}, but couldn't judge ${unjudged.map((i) => `${i.name}: ${i.why.join("; ")}`).join("; ")}.`;
+    why = gateFailed ? `What formyl can't judge fails the check rather than pass unseen; ${allow} passes it` + (unjudged.some(isLimited) ? `, except for a score ${POLICY_FILE} limits.` : ".") : `The check passes only because of ${allow}: without it, what formyl can't judge fails it.`;
+  } else if (unproven.length > 0) {
+    outcome2 = "limit_not_proven";
+    const ns = unproven.map((l) => targetName(l.target));
+    headline = `${compared}, but couldn't show that ${list(ns)} stayed within your ${ns.length === 1 ? "limit" : "limits"}.`;
+    why = `A limit is proven only when the 95% interval's worst end is inside it, over at least ${MIN_CASES} cases; an unproven limit fails the check.`;
+  } else if (few.length > 0) {
+    outcome2 = "low_coverage";
+    if (matched < MIN_CASES) {
+      const ns = few.map((i) => i.name);
+      headline = `${compared}, but ${matched === 0 ? "no cases matched" : `only ${count2(matched, "case")} matched`}, fewer than the ${MIN_CASES} it takes to tell a change, so it couldn't tell whether ${list(ns)} changed.`;
+      why = "Too few cases doesn't fail the check, and isn't proof of no change.";
+    } else {
+      headline = `${compared}, but ${few.map((i) => `${i.name} has a usable score in both runs for only ${i.pairs ?? 0} of the ${matched} matched cases`).join("; ")}: fewer than the ${MIN_CASES} it takes to tell a change.`;
+      why = !few.some((i) => scorers.includes(i)) ? "Too few cases doesn't fail the check, and isn't proof of no change." : gateFailed ? `With ${MIN_CASES} or more matched cases, missing or errored scores hide the result, so this fails the check; ${allow} passes it.` : `The check passes only because of ${allow}: without it, what formyl can't judge fails it.`;
+    }
+  } else if (limited && !gateFailed) {
+    outcome2 = "limits_proven";
+    const ns = decision.limits.map((l) => targetName(l.target));
+    headline = `${compared}, and ${list(ns)} stayed within your ${ns.length === 1 ? "limit" : "limits"}, proven by the 95% interval.`;
+    why = "Every limit is proven, and nothing that can fail the check is worse.";
+  } else if (noise.length > 0 || counts.length > 0) {
+    outcome2 = "inconclusive";
+    const clauses = [];
+    if (noise.length > 0) {
+      const ns = noise.map((i) => i.name);
+      clauses.push(`couldn't tell whether ${list(ns)} changed: the change is within noise`);
+    }
+    if (counts.length > 0) {
+      const ns = counts.map((i) => i.name);
+      clauses.push(`${list(ns)} ${ns.length === 1 ? "has" : "have"} no verdict (a label scorer, compared by counts)`);
+    }
+    headline = `${compared}, but ${clauses.join("; ")}.`;
+    why = noise.length > 0 ? "Within noise doesn't fail the check, and isn't proof of no change." : "A label scorer's counts don't fail the check: read them below.";
+  } else {
+    outcome2 = "improved";
+    const ns = having(judged2, "better").map((i) => i.name);
+    headline = `${compared}, and ${list(ns)} ${isAre(ns)} better, by more than noise.`;
+    why = "Nothing that can fail the check is worse.";
+  }
+  const outcomeFails = outcome2 === "regression" || outcome2 === "limit_not_proven" || gateFailed && outcome2 !== "limits_proven";
+  const evidence = [...all, ...metrics].map((i) => i.line);
+  if (scorers.length === 0)
+    evidence.push(
+      limited ? `No scorer is ${names.named}: only agent_error_rate and what ${POLICY_FILE} limits can fail the check.` : `No scorer is ${names.named}: only agent_error_rate can fail the check.`
+    );
+  const gaps = [];
+  const oneRun = c.cases.onlyBaseline + c.cases.onlyCandidate;
+  if (oneRun > 0)
+    gaps.push(
+      `${count2(oneRun, "case is", "cases are")} in one run only, so not compared: ${c.cases.onlyBaseline} only in the baseline, ${c.cases.onlyCandidate} only in this run.`
+    );
+  const errors = c.agentErrors.baseline + c.agentErrors.candidate;
+  if (errors > 0)
+    gaps.push(
+      `The agent failed on ${count2(c.agentErrors.baseline, "trial")} in the baseline and ${c.agentErrors.candidate} in this run: failed trials have no scores, and count in agent_error_rate.`
+    );
+  if (c.unfinished) gaps.push("A run is unfinished: only the cases both runs have are compared.");
+  return {
+    outcome: outcome2,
+    label: OUTCOME_LABELS[outcome2],
+    compared: true,
+    colour: decision.colour,
+    failed: decision.colour === "red",
+    headline,
+    why: decisionWhy(
+      decision,
+      why,
+      outcomeFails,
+      /passes only because/.test(why) ? `What formyl couldn't judge was passed by ${allow}; the check fails on what's said below.` : "Nothing formyl compared fails the check; it fails on what's said below."
+    ),
+    limits: renderLimits(decision.limits),
+    decision: decisionLines(decision),
+    evidence,
+    gaps
+  };
+}
+function explainNoBaseline(none, decision, opts = {}) {
+  const names = opts.names ?? CLI_NAMES;
+  const what = none.replace(/^no baseline: /, "");
+  const required2 = decision.failures.some((f) => f.kind === "no_baseline");
+  const why = required2 ? `A missing baseline fails the check: ${names.requireBaseline} asks for one.` : `A missing baseline doesn't fail the check, and isn't proof of no change; ${names.requireBaseline} makes it fail.`;
+  return {
+    outcome: "no_baseline",
+    label: OUTCOME_LABELS.no_baseline,
+    compared: false,
+    colour: decision.colour,
+    failed: decision.colour === "red",
+    headline: `${what}: nothing to compare against, so nothing was compared.`,
+    why: decisionWhy(
+      decision,
+      why,
+      required2,
+      "A missing baseline doesn't fail the check; it fails on what's said below."
+    ),
+    limits: [],
+    decision: decisionLines(decision),
+    evidence: [],
+    gaps: []
+  };
+}
+function explainSkipped(headline, why) {
+  return {
+    outcome: "skipped",
+    label: OUTCOME_LABELS.skipped,
+    compared: false,
+    colour: "gray",
+    failed: false,
+    headline,
+    why,
+    limits: [],
+    decision: [],
+    evidence: [],
+    gaps: []
+  };
+}
+var failsCheck = (d) => d !== null && d.colour === "red" && (d.why === "policy_error" || d.failures.some((f) => f.kind !== "unsent"));
 
 // ../cli/src/files.ts
 import { readFile as readFile3, stat } from "node:fs/promises";
@@ -1600,10 +2866,10 @@ async function checkCommand(command, env, cwd) {
     }
   };
   if (file.includes("/")) {
-    if (await runnable(resolve(cwd, file))) return;
+    if (await runnable(resolve2(cwd, file))) return;
     throw new UsageError(`${file}: not found, or not executable`);
   }
-  for (const dir of (env.PATH ?? "").split(delimiter)) if (dir && await runnable(join2(dir, file))) return;
+  for (const dir of (env.PATH ?? "").split(delimiter)) if (dir && await runnable(join3(dir, file))) return;
   throw new UsageError(`${file}: no such command on PATH`);
 }
 var groups = /* @__PURE__ */ new Map();
@@ -1696,7 +2962,7 @@ function runCommand(command, opts) {
       stop();
     };
     opts.signal?.addEventListener("abort", onAbort, { once: true });
-    const finish = () => {
+    const finish2 = () => {
       if (finished) return;
       finished = true;
       pruneGroups();
@@ -1720,13 +2986,13 @@ function runCommand(command, opts) {
     };
     child.on("error", (e) => {
       spawnError = e.message;
-      finish();
+      finish2();
     });
-    child.on("exit", (code, signal) => {
-      exited = { code, signal };
-      setTimeout(finish, DRAIN_MS).unref();
+    child.on("exit", (code2, signal) => {
+      exited = { code: code2, signal };
+      setTimeout(finish2, DRAIN_MS).unref();
     });
-    child.on("close", finish);
+    child.on("close", finish2);
   });
 }
 function outputOf(job, r, metrics, timeoutMs) {
@@ -1765,10 +3031,10 @@ async function runEval(input2, deps) {
         );
     },
     execute: async (job, { run, scorers, signal }) => {
-      const dir = await mkdtemp(join2(tmpdir(), "formyl-"));
+      const dir = await mkdtemp(join3(tmpdir(), "formyl-"));
       try {
-        const metricsFile = join2(dir, "metrics.json");
-        const scoresFile = join2(dir, "scores.json");
+        const metricsFile = join3(dir, "metrics.json");
+        const scoresFile = join3(dir, "scores.json");
         const env = {
           ...deps.env,
           FORMYL_RUN: run.id,
@@ -1800,10 +3066,11 @@ async function runEval(input2, deps) {
 }
 
 // src/action.ts
-import { execFile as execFile2, spawn as spawn2 } from "node:child_process";
+import { execFile as execFile3, spawn as spawn2 } from "node:child_process";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { mkdtemp as mkdtemp2, rm as rm3 } from "node:fs/promises";
 import { tmpdir as tmpdir2 } from "node:os";
-import { join as join3 } from "node:path";
+import { join as join4 } from "node:path";
 
 // src/github.ts
 import { readFile as readFile4 } from "node:fs/promises";
@@ -1819,11 +3086,21 @@ async function readEvent(env) {
     }
   const pr = payload.pull_request;
   const defaultBranch2 = payload.repository?.default_branch;
-  const base = { name, repository, defaultBranch: typeof defaultBranch2 === "string" ? defaultBranch2 : null };
+  const text = (v) => typeof v === "string" ? v : "";
+  const orNull = (v) => typeof v === "string" ? v : null;
+  const base = {
+    name,
+    action: orNull(payload.action),
+    label: orNull(payload.label?.name),
+    sender: orNull(payload.sender?.login),
+    repository,
+    defaultBranch: orNull(defaultBranch2)
+  };
+  const groupSha = payload.merge_group?.head_sha;
+  if (name === "merge_group" && typeof groupSha === "string") return { ...base, mergeGroup: { headSha: groupSha } };
   if (!pr || typeof pr.number !== "number") return base;
   const headRepo = pr.head?.repo?.full_name;
   const baseRepo = pr.base?.repo?.full_name;
-  const text = (v) => typeof v === "string" ? v : "";
   return {
     ...base,
     pr: {
@@ -1838,8 +3115,20 @@ async function readEvent(env) {
   };
 }
 var fromFork = (pr) => pr.headRepo === null || pr.headRepo !== pr.baseRepo;
-var commentMarker = (project, dataset) => `<!-- formyl-eval:${encodeURIComponent(project)}/${encodeURIComponent(dataset)} -->`;
+var commentMarker = (project, dataset, check = "formyl") => `<!-- formyl-eval:${encodeURIComponent(project)}/${encodeURIComponent(dataset)}${check === "formyl" ? "" : `?check=${encodeURIComponent(check)}`} -->`;
 var ACTIONS_BOT = "github-actions[bot]";
+var ACTIONS_APP = "github-actions";
+var CHECK_EXTERNAL_ID = "formyl-check";
+var GithubError = class extends Error {
+  name = "GithubError";
+  status;
+  constructor(message2, status) {
+    super(message2);
+    this.status = status;
+  }
+};
+var EVENT_PAGES = 100;
+var segments = (path) => path.split("/").map(encodeURIComponent).join("/");
 function createGithub(options) {
   const base = options.apiUrl.replace(/\/+$/, "");
   const doFetch = options.fetch ?? ((input2, init) => globalThis.fetch(input2, init));
@@ -1863,7 +3152,7 @@ function createGithub(options) {
           await new Promise((r) => setTimeout(r, 1e3 * attempt));
           continue;
         }
-        throw new Error(`${method} ${new URL(url).pathname}: couldn't reach ${base} (${e.message})`);
+        throw new GithubError(`${method} ${new URL(url).pathname}: couldn't reach ${base} (${e.message})`, 0);
       }
       if (res.status >= 500 && attempt < 3) {
         await new Promise((r) => setTimeout(r, 1e3 * attempt));
@@ -1872,12 +3161,33 @@ function createGithub(options) {
       const text = await res.text();
       if (!res.ok) {
         const detail = text.length > 300 ? `${text.slice(0, 300)}\u2026` : text;
-        throw new Error(`${method} ${new URL(url).pathname}: ${res.status} ${detail}`);
+        throw new GithubError(`${method} ${new URL(url).pathname}: ${res.status} ${detail}`, res.status);
       }
       return { body: text ? JSON.parse(text) : null, link: res.headers.get("link") };
     }
   }
-  const issue = (n) => `${base}/repos/${options.repository}/issues/${n}`;
+  const repo = `${base}/repos/${options.repository}`;
+  const issue = (n) => `${repo}/issues/${n}`;
+  async function* pages(first, most = 10) {
+    let url = first;
+    for (let n = 0; url && n < most; n++) {
+      const page = await call("GET", url);
+      yield page.body;
+      const next = /<([^>]+)>;\s*rel="next"/.exec(page.link ?? "")?.[1] ?? null;
+      url = next?.startsWith(`${base}/`) ? next : null;
+    }
+  }
+  const missing = (e) => e instanceof GithubError && (e.status === 403 || e.status === 404);
+  async function checkRunFor(sha, name) {
+    const query = new URLSearchParams({ check_name: name, filter: "all", per_page: "100" });
+    let found = null;
+    for await (const body of pages(`${repo}/commits/${encodeURIComponent(sha)}/check-runs?${query}`)) {
+      for (const r of body?.check_runs ?? [])
+        if (r.name === name && r.app?.slug === ACTIONS_APP && r.external_id === CHECK_EXTERNAL_ID && (!found || r.id > found.id))
+          found = r;
+    }
+    return found ? { id: found.id } : null;
+  }
   async function author() {
     try {
       const me = (await call("GET", `${base}/user`)).body;
@@ -1887,7 +3197,29 @@ function createGithub(options) {
     }
     return ACTIONS_BOT;
   }
+  async function commentBy(pr, marker, expected) {
+    let url = `${issue(pr)}/comments?per_page=100`;
+    let found;
+    while (url && !found) {
+      const page = await call("GET", url);
+      found = page.body.find(
+        (c) => c.user?.login === expected && typeof c.body === "string" && c.body.startsWith(`${marker}
+`)
+      );
+      const next = /<([^>]+)>;\s*rel="next"/.exec(page.link ?? "")?.[1] ?? null;
+      url = next?.startsWith(`${base}/`) ? next : null;
+    }
+    return found;
+  }
   return {
+    /**
+     * The text of the pull request's comment by this token's author that starts with `marker` (the one upsertComment
+     * writes), or null when there's none. Anyone with write access can edit it, so what it says is checked before use.
+     */
+    async findComment(pr, marker) {
+      const found = await commentBy(pr, marker, await author());
+      return typeof found?.body === "string" ? found.body : null;
+    },
     /**
      * The pull request's comment by this token's author that starts with `marker`, made or edited to `body`. A comment
      * by anyone else is never taken, whatever it starts with: posting the marker can't hijack or hide the Action's.
@@ -1896,17 +3228,7 @@ function createGithub(options) {
      */
     async upsertComment(pr, marker, body) {
       const expected = await author();
-      let url = `${issue(pr)}/comments?per_page=100`;
-      let found;
-      while (url && !found) {
-        const page = await call("GET", url);
-        found = page.body.find(
-          (c2) => c2.user?.login === expected && typeof c2.body === "string" && c2.body.startsWith(`${marker}
-`)
-        );
-        const next = /<([^>]+)>;\s*rel="next"/.exec(page.link ?? "")?.[1] ?? null;
-        url = next?.startsWith(`${base}/`) ? next : null;
-      }
+      const found = await commentBy(pr, marker, expected);
       if (found) {
         const answer2 = await call("PATCH", `${base}/repos/${options.repository}/issues/comments/${found.id}`, { body });
         const c2 = answer2.body;
@@ -1915,22 +3237,172 @@ function createGithub(options) {
       const answer = await call("POST", `${issue(pr)}/comments`, { body });
       const c = answer.body;
       return { action: "created", url: c.html_url ?? "", author: c.user?.login ?? expected, expected };
+    },
+    checkRunFor,
+    /** The names of the pull request's labels, now (every page). Needs `pull-requests: read`. */
+    async listLabels(pr) {
+      const names = [];
+      for await (const body of pages(`${issue(pr)}/labels?per_page=100`))
+        for (const l of Array.isArray(body) ? body : [])
+          if (typeof l?.name === "string") names.push(l.name);
+      return names;
+    },
+    /**
+     * Who added the label `name` to the pull request: the actor of the last `labeled` event for it with no later
+     * `unlabeled`, from the issue's events (every page, oldest first), or null when the events don't say (GitHub's
+     * events can lag its labels). `complete` is false when there were more pages than it reads (EVENT_PAGES): the
+     * login is then null, not a stale answer. Needs `pull-requests: read`, which `pull-requests: write` includes.
+     */
+    async labeledBy(pr, name) {
+      let by = null;
+      let url = `${issue(pr)}/events?per_page=100`;
+      for (let n = 0; url; n++) {
+        if (n === EVENT_PAGES) return { login: null, complete: false };
+        const page = await call("GET", url);
+        for (const e of Array.isArray(page.body) ? page.body : []) {
+          if (e?.label?.name !== name) continue;
+          if (e.event === "labeled") by = typeof e.actor?.login === "string" ? e.actor.login : null;
+          else if (e.event === "unlabeled") by = null;
+        }
+        const next = /<([^>]+)>;\s*rel="next"/.exec(page.link ?? "")?.[1] ?? null;
+        url = next?.startsWith(`${base}/`) ? next : null;
+      }
+      return { login: by, complete: true };
+    },
+    /**
+     * The repository's label `name`, made with `color` and `description` when it doesn't exist; GitHub's 422 (it
+     * exists already) is fine. A 403 (the token may not make labels) is fine too when the label exists. Throws the
+     * GithubError of any other answer.
+     */
+    async ensureLabel(name, color, description) {
+      try {
+        await call("POST", `${repo}/labels`, { name, color, description });
+        return "created";
+      } catch (e) {
+        if (e instanceof GithubError && e.status === 422) return "exists";
+        if (!(e instanceof GithubError && e.status === 403)) throw e;
+        try {
+          await call("GET", `${repo}/labels/${encodeURIComponent(name)}`);
+          return "exists";
+        } catch {
+          throw e;
+        }
+      }
+    },
+    /**
+     * The check `name` on commit `sha`, completed with `check`: the run checkRunFor finds, updated in place, or a new
+     * one. Answers its page (`html_url`), null when GitHub doesn't say. Needs `checks: write`; throws the GithubError
+     * GitHub answered.
+     */
+    async postCheck(sha, name, check) {
+      const result = {
+        status: "completed",
+        conclusion: check.conclusion,
+        completed_at: (/* @__PURE__ */ new Date()).toISOString(),
+        output: { title: check.title, summary: check.summary }
+      };
+      const urlOf = (body) => {
+        const url = body?.html_url;
+        return typeof url === "string" && url ? url : null;
+      };
+      const existing = await checkRunFor(sha, name);
+      if (existing) {
+        const updated = await call("PATCH", `${repo}/check-runs/${existing.id}`, result);
+        return { action: "updated", id: existing.id, url: urlOf(updated.body) };
+      }
+      const made = await call("POST", `${repo}/check-runs`, {
+        name,
+        head_sha: sha,
+        external_id: CHECK_EXTERNAL_ID,
+        ...result
+      });
+      return { action: "created", id: made.body.id, url: urlOf(made.body) };
+    },
+    /**
+     * The commit status `context` on commit `sha` (POST …/statuses/{sha}), which replaces the last one of that context.
+     * A status belongs to no check suite, so a workflow run again on the commit never drops it. Needs
+     * `statuses: write`; throws the GithubError GitHub answered.
+     */
+    async postStatus(sha, context, status) {
+      await call("POST", `${repo}/statuses/${encodeURIComponent(sha)}`, {
+        context,
+        state: status.state,
+        description: status.description,
+        ...status.targetUrl === null ? {} : { target_url: status.targetUrl }
+      });
+    },
+    /**
+     * The file at `path` in commit `ref`, through the contents API: its bytes, and its size as GitHub reports it
+     * (`bytes` is null when GitHub doesn't serve the content, over 1 MB). Null when there's no such file (404). Throws
+     * an Error for a path that isn't a file (a directory, a submodule), and the GithubError of any other answer.
+     */
+    async fileAt(ref, path) {
+      let body;
+      try {
+        body = (await call("GET", `${repo}/contents/${segments(path)}?ref=${encodeURIComponent(ref)}`)).body;
+      } catch (e) {
+        if (e instanceof GithubError && e.status === 404) return null;
+        throw e;
+      }
+      const file = body;
+      if (Array.isArray(body) || file?.type !== "file") throw new Error("isn't a regular file");
+      const size = typeof file.size === "number" ? file.size : 0;
+      if (file.encoding !== "base64" || typeof file.content !== "string") return { size, bytes: null };
+      return { size, bytes: Buffer.from(file.content, "base64") };
+    },
+    /**
+     * The status checks branch `branch` requires, by context: classic branch protection's
+     * (`protection.required_status_checks`, its `contexts` and `checks`, from GET …/branches/{branch}) and every
+     * ruleset's `required_status_checks` rule that applies to it (GET …/rules/branches/{branch}). Both need only read
+     * access. A source GitHub refuses (403, 404) adds nothing; null when neither could be read. Other failures throw.
+     */
+    async requiredChecks(branch) {
+      const contexts = /* @__PURE__ */ new Set();
+      let read = false;
+      try {
+        const b = (await call("GET", `${repo}/branches/${segments(branch)}`)).body;
+        read = true;
+        const required2 = b?.protection?.required_status_checks;
+        for (const c of Array.isArray(required2?.contexts) ? required2.contexts : [])
+          if (typeof c === "string") contexts.add(c);
+        for (const c of Array.isArray(required2?.checks) ? required2.checks : [])
+          if (typeof c?.context === "string") contexts.add(c.context);
+      } catch (e) {
+        if (!missing(e)) throw e;
+      }
+      try {
+        for await (const body of pages(`${repo}/rules/branches/${segments(branch)}?per_page=100`)) {
+          read = true;
+          for (const rule of Array.isArray(body) ? body : []) {
+            const checks = rule?.parameters?.required_status_checks;
+            if (rule?.type === "required_status_checks" && Array.isArray(checks)) {
+              for (const c of checks)
+                if (typeof c?.context === "string") contexts.add(c.context);
+            }
+          }
+        }
+      } catch (e) {
+        if (!missing(e)) throw e;
+      }
+      return read ? [...contexts] : null;
     }
   };
 }
 
 // ../cli/src/commands/eval.ts
 function parseDataset(value) {
-  const at = value.lastIndexOf("@");
-  if (at <= 0) return { name: value };
-  const version = value.slice(at + 1);
+  const at2 = value.lastIndexOf("@");
+  if (at2 <= 0) return { name: value };
+  const version = value.slice(at2 + 1);
   if (!/^[1-9]\d*$/.test(version))
     throw new UsageError(`--dataset takes <name>[@<version>], the version a number: not ${JSON.stringify(value)}`);
-  return { name: value.slice(0, at), version: Number(version) };
+  return { name: value.slice(0, at2), version: Number(version) };
 }
 
 // src/inputs.ts
 var input = (env, name) => (env[`INPUT_${name.replace(/ /g, "_").toUpperCase()}`] ?? "").trim();
+var DEFAULT_CHECK_NAME = "formyl";
+var CHECK_NAME_MAX = 91;
 function bool(env, name) {
   const value = input(env, name);
   if (["true", "True", "TRUE"].includes(value)) return true;
@@ -1988,8 +3460,13 @@ function readInputs(env) {
     timeoutMs: duration("timeout", "300s"),
     scoresTimeoutMs: duration("scores-timeout", "10m"),
     githubToken: input(env, "github-token"),
-    githubApiUrl: input(env, "github-api-url") || env.GITHUB_API_URL || "https://api.github.com"
+    githubApiUrl: input(env, "github-api-url") || env.GITHUB_API_URL || "https://api.github.com",
+    checkName: input(env, "check-name") || DEFAULT_CHECK_NAME
   };
+  if ([...inputs.checkName].length > CHECK_NAME_MAX || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(inputs.checkName))
+    throw new UsageError(
+      `check-name takes a name of at most ${CHECK_NAME_MAX} characters on one line, with no control or invisible characters: not ${JSON.stringify(inputs.checkName)}`
+    );
   try {
     new URL(inputs.githubApiUrl);
   } catch {
@@ -2001,7 +3478,13 @@ var runName = (pr) => pr === void 0 ? void 0 : `pr-${pr}`;
 
 // src/markdown.ts
 var COMMENT_LIMIT = 65536;
-var DAY_MS = 864e5;
+var CHECK_SUMMARY_LIMIT = 65535;
+var ACTION_NAMES = {
+  named: "named in scorers",
+  allowUncompared: "allow-uncompared",
+  requireBaseline: "require-baseline"
+};
+var DAY_MS2 = 864e5;
 var STALE_DAYS = 7;
 var CELL_CHARS = 100;
 var ENTITIES = {
@@ -2012,17 +3495,49 @@ var ENTITIES = {
   "@": "@&#8203;",
   "#": "#&#8203;"
 };
+var INVISIBLE_CLASS = String.raw`\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}`;
+var INVISIBLE = new RegExp(`[${INVISIBLE_CLASS}]`, "u");
+var INVISIBLE_ALL = new RegExp(`[${INVISIBLE_CLASS}]`, "gu");
+var shown = (c) => {
+  const cp = c.codePointAt(0) ?? 0;
+  return cp > 65535 ? `\\u{${cp.toString(16)}}` : `\\u${cp.toString(16).padStart(4, "0")}`;
+};
+var span = (c) => `<span>${c}</span>`;
+var MD_SPECIAL = new RegExp(
+  // \x60 is the backtick.
+  String.raw`\r\n|[\r\n\t]|[&<>@#$]|[\\\x60*_[\]()+\-.!|~:=]|[${INVISIBLE_CLASS}]`,
+  "gu"
+);
+var HTML_SPECIAL = new RegExp(String.raw`\r\n|[\r\n\t]|[&<>"@#$:\-]|[${INVISIBLE_CLASS}]`, "gu");
+function postFiltered(c, at2, text) {
+  if (c === "$") return true;
+  if (c === ":") return /[A-Za-z0-9_+-]/.test(text[at2 + 1] ?? "");
+  if (c === "-") return /gh$/i.test(text.slice(Math.max(0, at2 - 2), at2)) && /\d/.test(text[at2 + 1] ?? "");
+  return false;
+}
 function md(text) {
-  return text.replace(/\r\n|[\r\n]|[&<>@#]|[\\`*_[\]()+\-.!|~:$]/g, (c) => {
-    if (c === "\r\n" || c === "\r" || c === "\n") return " ";
+  return text.replace(MD_SPECIAL, (c, at2) => {
+    if (c === "\r\n" || c === "\r" || c === "\n" || c === "	") return " ";
+    if (INVISIBLE.test(c)) return shown(c);
+    if (postFiltered(c, at2, text)) return span(c);
     return ENTITIES[c] ?? `\\${c}`;
   });
 }
 function html(text) {
-  return text.replace(
-    /\r\n|[\r\n]|[&<>"@#]/g,
-    (c) => c === "\r\n" || c === "\r" || c === "\n" ? " " : ENTITIES[c] ?? c
-  );
+  return text.replace(HTML_SPECIAL, (c, at2) => {
+    if (c === "\r\n" || c === "\r" || c === "\n" || c === "	") return " ";
+    if (INVISIBLE.test(c)) return shown(c);
+    if (postFiltered(c, at2, text)) return span(c);
+    return ENTITIES[c] ?? c;
+  });
+}
+var visible = (text) => text.replace(INVISIBLE_ALL, shown);
+function code(text) {
+  const safe = visible(text);
+  const longest = Math.max(0, ...(safe.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(longest + 1);
+  const pad = safe.startsWith("`") || safe.endsWith("`") || safe === "" ? " " : "";
+  return `${fence}${pad}${safe}${pad}${fence}`;
 }
 function cut(text, max) {
   if (text.length <= max) return text;
@@ -2039,9 +3554,45 @@ function ago(ms) {
 function staleWarning(finishedAt, now) {
   if (!finishedAt) return null;
   const ms = now.getTime() - new Date(finishedAt).getTime();
-  if (ms <= STALE_DAYS * DAY_MS) return null;
-  return `the baseline is ${Math.floor(ms / DAY_MS)} days old, over ${STALE_DAYS}: the default branch may have changed a lot since. Run the eval on pushes to it (or on a schedule) to keep a fresh baseline, or use baseline: rerun.`;
+  if (ms <= STALE_DAYS * DAY_MS2) return null;
+  return `the baseline is ${Math.floor(ms / DAY_MS2)} days old, over ${STALE_DAYS}: the default branch may have changed a lot since. Run the eval on pushes to it (or on a schedule) to keep a fresh baseline, or use baseline: rerun.`;
 }
+var ACCEPT_LABEL = "formyl: accept";
+var PAIR_START = "<!-- formyl-pair:";
+var PAIR_END = " -->";
+var pairMarker = (p) => `${PAIR_START}${encodeURIComponent(
+  JSON.stringify({
+    head: p.head,
+    baseline: p.baseline,
+    candidate: p.candidate,
+    unsent: p.unsent,
+    baselineLabel: p.baselineLabel,
+    mac: p.mac
+  })
+)}${PAIR_END}`;
+var UUID2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function readPair(body) {
+  const line = body.split("\n")[1] ?? "";
+  if (!line.startsWith(PAIR_START) || !line.endsWith(PAIR_END)) return null;
+  let p;
+  try {
+    const value = JSON.parse(decodeURIComponent(line.slice(PAIR_START.length, -PAIR_END.length)));
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+    p = value;
+  } catch {
+    return null;
+  }
+  const { head, baseline, candidate, unsent, baselineLabel, mac } = p;
+  if (typeof head !== "string" || !/^[0-9a-f]{40}$/.test(head)) return null;
+  if (baseline !== null && (typeof baseline !== "string" || !UUID2.test(baseline))) return null;
+  if (typeof candidate !== "string" || !UUID2.test(candidate)) return null;
+  if (typeof unsent !== "number" || !Number.isSafeInteger(unsent) || unsent < 0) return null;
+  if (baselineLabel !== null && typeof baselineLabel !== "string") return null;
+  if (typeof mac !== "string" || !/^[0-9a-f]{64}$/.test(mac)) return null;
+  return { head, baseline, candidate, unsent, baselineLabel, mac };
+}
+var ACCEPT_LINE = `To accept this anyway, add the label ${ACCEPT_LABEL}.`;
+var CREATE_LABEL_LINE = `To accept this anyway, create the label ${ACCEPT_LABEL} in this repository (formyl's token can't), then add it.`;
 var ALL = { cases: Number.POSITIVE_INFINITY, rows: Number.POSITIVE_INFINITY, notes: Number.POSITIVE_INFINITY };
 var TRIES2 = [
   ALL,
@@ -2051,25 +3602,49 @@ var TRIES2 = [
   ...[200, 50, 10, 0].map((rows) => ({ ...ALL, cases: 0, rows })),
   ...[20, 5, 0].map((notes) => ({ cases: 0, rows: 0, notes }))
 ];
+var COMMENT_FIT = { what: "a comment", limit: COMMENT_LIMIT };
+var SUMMARY_FIT = { what: "a check's summary", limit: CHECK_SUMMARY_LIMIT };
 function renderComment(r, limit = COMMENT_LIMIT) {
+  return fitted(r, limit === COMMENT_LIMIT ? COMMENT_FIT : { ...COMMENT_FIT, limit });
+}
+function renderSummary(r) {
+  return fitted(r, SUMMARY_FIT);
+}
+function fitted(r, fit) {
   let text = "";
   for (const limits of TRIES2) {
-    text = render(r, limits);
-    if (text.length <= limit) return text;
+    text = render(r, limits, fit);
+    if (text.length <= fit.limit) return text;
   }
   const tail = `
 
-\u2026cut here to fit GitHub's limit for a comment: the run's page has all of it.
+\u2026cut here to fit GitHub's limit for ${fit.what}: the run's page has all of it.
 `;
-  return cut(text, limit - tail.length - 1) + tail;
+  return cut(text, fit.limit - tail.length - 1) + tail;
 }
-var STATUS = { passed: "PASSED", failed: "FAILED", error: "ERROR: the eval did not finish" };
-function render(r, limits) {
-  const out = [r.marker];
+var STATUS = {
+  passed: "PASSED",
+  gray: "PASSED, NOT PROVEN",
+  failed: "FAILED",
+  error: "ERROR: the eval did not finish",
+  skipped: "SKIPPED"
+};
+var requiredNote = (check, base) => `${code(check)} isn't a required check on ${code(base)}: require it in branch protection.`;
+function render(r, limits, fit) {
+  const out = [r.marker, ...r.pair ? [pairMarker(r.pair)] : []];
   const cutShort = limits !== ALL;
-  out.push(`### formyl eval of ${md(r.dataset)}: ${STATUS[r.status]}`, "");
+  const e = r.status === "error" ? void 0 : r.explanation;
+  const outcome2 = e && r.status !== "skipped" ? titleOutcome(e, r) : "";
+  out.push(`### formyl eval of ${md(r.dataset)}: ${STATUS[r.status]}${outcome2}`, "");
+  if (e) out.push(`**${e.label}:** ${md(e.headline)} ${md(e.why)}`, "");
+  if (e && e.limits.length > 0)
+    out.push(`**Quality limits** (${md(POLICY_FILE)}):`, ...e.limits.map((l) => `- ${md(l)}`), "");
+  for (const line of r.decision?.notes ?? []) out.push(md(line), "");
+  if (r.required) out.push(`> **Note:** ${requiredNote(r.required.check, r.required.base)}`, "");
   if (r.reasons.length > 0) {
-    out.push(r.status === "error" ? "**What stopped it:**" : "**The check fails:**");
+    out.push(
+      r.status === "error" ? "**What stopped it:**" : r.status === "gray" ? "**What failed, and was let pass (not proven):**" : "**The check fails:**"
+    );
     for (const reason of r.reasons) out.push(`- ${md(reason)}`);
     out.push("");
   }
@@ -2086,13 +3661,11 @@ function render(r, limits) {
     );
   } else if (runLink) out.push(`This run: ${runLink}${head}`, "");
   for (const w of r.warnings) out.push(`> **Warning:** ${md(w)}`, "");
-  if (r.noBaseline) {
-    const why = r.noBaseline.replace(/^no baseline: /, "");
-    out.push(`**No baseline:** ${md(why)}. Nothing was compared.`, "");
-  }
+  if (e && e.evidence.length + e.gaps.length > 0)
+    out.push(`**Evidence** (${md(USABLE_PAIRS)}):`, ...[...e.evidence, ...e.gaps].map((l) => `- ${md(l)}`), "");
   if (cutShort)
     out.push(
-      "_Some of the comparison is left out to fit GitHub's limit for a comment (65,536 characters): the run's page has all of it._",
+      `_Some of the comparison is left out to fit GitHub's limit for ${fit.what} (${fit.limit.toLocaleString("en-US")} characters): the run's page has all of it._`,
       ""
     );
   if (r.compared && c) {
@@ -2102,7 +3675,7 @@ function render(r, limits) {
     if (c.unfinished) out.push("Unfinished: a run lacks some outputs, so this compares only the cases both have.");
     if (r.compared.narrowed.length > 0)
       out.push(`Narrowed to fit formyl's limits: ${md(r.compared.narrowed.join("; "))}.`);
-    out.push("", ...table(c, r.compared.named, limits.rows), "");
+    out.push("", ...table(c, r.compared.named, r.compared.limited, limits.rows), "");
     for (const s of c.scorers.filter((x) => x.labels))
       out.push(
         `${md(s.scorer.name)} (labels, baseline \u2192 this run): ${Object.entries(s.labels ?? {}).map(([label, [inBase, inThis]]) => `${md(label)} ${inBase} \u2192 ${inThis}`).join(", ")}`,
@@ -2122,12 +3695,32 @@ function render(r, limits) {
       out.push(...caseTable(t, limits.cases), "");
     }
     out.push(traces(c), "");
+    const limited = (r.compared.limited?.scorers.length ?? 0) + (r.compared.limited?.metrics.length ?? 0) > 0;
     out.push(
-      `<sub>Bold rows can fail the check: the scorers named in \`scorers\`, and agent_error_rate. A verdict is better or worse when the 95% interval excludes zero and the sign test agrees at ${SIGNIFICANCE * 100}%; too few below ${MIN_CASES} cases. Change is this run minus the baseline.</sub>`
+      `<sub>Bold rows can fail the check: the scorers named in \`scorers\`${limited ? `, what ${POLICY_FILE} limits` : ""}, and agent_error_rate. A verdict is better or worse when the 95% interval excludes zero and the sign test agrees at ${SIGNIFICANCE * 100}%; too few below ${MIN_CASES} cases. Change is this run minus the baseline.</sub>`
     );
   }
+  if (acceptable(r)) out.push("", r.labelMissing ? CREATE_LABEL_LINE : ACCEPT_LINE);
   return `${out.join("\n").trimEnd()}
 `;
+}
+var acceptable = (r) => r.status === "failed" && !!r.decision && r.decision.why !== "policy_error";
+function titleOutcome(e, r) {
+  const label = e.label.toLowerCase();
+  const d = r.decision;
+  if (d?.why === "policy_error")
+    return r.unread ? ` (${label}; ${md(POLICY_FILE)} not read)` : ` (${label}; an error in ${md(POLICY_FILE)})`;
+  const outside = d?.failures.filter((f) => f.kind === "unsent" || f.kind === "expired") ?? [];
+  if (d?.colour === "red" && outside.length > 0 && outside.length === d.failures.length) {
+    const what = [
+      ...outside.some((f) => f.kind === "unsent") ? ["values not sent"] : [],
+      ...outside.some((f) => f.kind === "expired") ? ["an exception expired"] : []
+    ];
+    return ` (${label}; ${what.join("; ")})`;
+  }
+  if (e.failed === (r.status === "failed")) return ` (${label})`;
+  if (r.status === "failed" && (r.unsent ?? 0) > 0) return ` (${label}; values not sent)`;
+  return "";
 }
 var named = (s, names) => isNamed({ ...s.scorer, valueType: s.valueType }, names);
 var cells = (v) => v ? [
@@ -2138,10 +3731,11 @@ var cells = (v) => v ? [
   fmt(v.signTest.p)
 ] : ["", "", "", "", ""];
 var where = (p) => `only in ${p === "baseline" ? "the baseline" : "this run"}`;
-function table(c, names, others) {
+function table(c, names, limited, others) {
   const rows = [];
+  const onlyLimited = (s) => isNamed({ ...s.scorer, valueType: s.valueType }, limited?.scorers ?? []);
   for (const m of c.metrics) {
-    const gating = m.builtIn && m.metric === "agent_error_rate";
+    const gating = m.builtIn && m.metric === "agent_error_rate" || (limited?.metrics.includes(m.metric) ?? false);
     const v = m.verdict;
     const word = m.presentIn === "both" ? verdictWord(v) : where(m.presentIn);
     const worse = v?.kind === "worse";
@@ -2166,7 +3760,7 @@ function table(c, names, others) {
       keep: gating,
       worse,
       cells: [
-        `${gating ? `**${md(s.scorer.name)}** (named)` : md(s.scorer.name)}${s.valueType === "label" ? " (labels)" : ""}`,
+        `${gating ? `**${md(s.scorer.name)}** (${onlyLimited(s) ? "limited" : "named"})` : md(s.scorer.name)}${s.valueType === "label" ? " (labels)" : ""}`,
         gating && worse ? `**${word}**` : word,
         ...cells(v),
         left
@@ -2175,14 +3769,14 @@ function table(c, names, others) {
   }
   const optional = rows.filter((x) => !x.keep);
   const kept = new Set([...optional.filter((x) => x.worse), ...optional.filter((x) => !x.worse)].slice(0, others));
-  const shown = rows.filter((x) => x.keep || kept.has(x));
+  const shown2 = rows.filter((x) => x.keep || kept.has(x));
   const lines = [
     "| | verdict | change | 95% interval | cases | up/down/same | p | left out |",
     "| --- | --- | --- | --- | --- | --- | --- | --- |",
-    ...shown.map((x) => `| ${x.cells.join(" | ")} |`)
+    ...shown2.map((x) => `| ${x.cells.join(" | ")} |`)
   ];
-  if (shown.length < rows.length)
-    lines.push(`| \u2026${rows.length - shown.length} more rows that can't fail the check, left out to fit | | | | | | | |`);
+  if (shown2.length < rows.length)
+    lines.push(`| \u2026${rows.length - shown2.length} more rows that can't fail the check, left out to fit | | | | | | | |`);
   return lines;
 }
 var score = (side) => side === null ? "not run" : side.score === null ? "\u2013" : fmt(side.score);
@@ -2196,15 +3790,15 @@ function caseTable(t, max) {
   const lines = [`<details><summary>${html(t.scorer)}: the cases that changed most</summary>`, ""];
   if (t.problem) lines.push(md(t.problem));
   else {
-    const shown = t.cases.slice(0, max);
+    const shown2 = t.cases.slice(0, max);
     lines.push(
       "| case | baseline | this run | change | this run's outcome (first trial) |",
       "| --- | --- | --- | --- | --- |",
-      ...shown.map(
+      ...shown2.map(
         (x) => `| ${md(cut(x.caseKey, CELL_CHARS))} | ${score(x.baseline)} | ${score(x.candidate)} | ${signed(x.change)} | ${outcome(x.candidate)} |`
       )
     );
-    if (t.cases.length > shown.length) lines.push("", `\u2026${t.cases.length - shown.length} more left out to fit.`);
+    if (t.cases.length > shown2.length) lines.push("", `\u2026${t.cases.length - shown2.length} more left out to fit.`);
   }
   lines.push("", "</details>");
   return lines;
@@ -2219,16 +3813,64 @@ function traces(c) {
     return "Traces: pending. Outputs are linked to their traces when the run finishes, and again 5 minutes and an hour later.";
   return `Traces: not compared (${c.breakdownReason}).`;
 }
+var CONCLUSION = {
+  passed: "success",
+  gray: "neutral",
+  failed: "failure"
+};
+var login = (name) => name && /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/.test(name) ? name : md(name ?? "");
+function checkTitle(r) {
+  const e = r.explanation;
+  const d = r.decision;
+  if (r.status === "error" || !e) return "Failed: the eval did not finish";
+  if (r.status === "skipped") return "Skipped: nothing compared";
+  const label = e.label.toLowerCase();
+  if (!d) return r.status === "failed" ? `Failed: ${label}` : `Passed: ${label}`;
+  if (d.why === "policy_error" && r.unread)
+    return `Failed: can't read ${POLICY_FILE} at the base commit${r.unread.hint ? " (github-token needs contents: read)" : ""}`;
+  if (d.why === "policy_error")
+    return `Failed: an error in ${POLICY_FILE}${d.error?.line == null ? "" : ` line ${d.error.line}`}`;
+  if (d.why === "accepted") return `Accepted by @${login(d.acceptedBy)}, not proven`;
+  if (d.why === "exception") return "Passed by an exception, not proven";
+  if (d.why === "warn_mode") return `Warn mode: ${label}, let pass`;
+  if (d.why === "no_baseline")
+    return d.notes.includes(LIMITS_NOT_TESTED) ? "Limits not tested: no baseline" : "No baseline: nothing compared, not proven";
+  if (r.status === "failed") {
+    if (e.failed && d.failures.some((f) => f.kind !== "unsent" && f.kind !== "expired")) return `Failed: ${label}`;
+    if (d.failures.some((f) => f.kind === "expired")) return "Failed: an exception expired";
+    return "Failed: values not sent";
+  }
+  return `Passed: ${label}`;
+}
+function checkOf(r) {
+  const conclusion = r.status === "error" ? "failure" : CONCLUSION[r.status === "skipped" ? "gray" : r.status];
+  return { conclusion, title: checkTitle(r), summary: renderSummary(r) };
+}
+var STATUS_DESCRIPTION_MAX = 140;
+function statusFor(check, targetUrl) {
+  const title = check.conclusion === "neutral" ? `Gray: ${check.title}` : check.title;
+  const pieces = Array.from(title, (c) => INVISIBLE.test(c) ? shown(c) : c);
+  let description = pieces.join("");
+  if (description.length > STATUS_DESCRIPTION_MAX) {
+    description = "";
+    for (const piece of pieces) {
+      if (description.length + piece.length > STATUS_DESCRIPTION_MAX - 1) break;
+      description += piece;
+    }
+    description += "\u2026";
+  }
+  return { state: check.conclusion === "failure" ? "failure" : "success", description, targetUrl };
+}
 
 // src/version.ts
-var VERSION = "0.2.0";
+var VERSION = "0.3.0";
 
 // src/workflow.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { appendFileSync } from "node:fs";
 var escapeData = (text) => text.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 function createWorkflow(env, write) {
-  const command = (kind, message2) => write(`::${kind}::${escapeData(message2)}
+  const command = (kind2, message2) => write(`::${kind2}::${escapeData(terminalLines(message2))}
 `);
   return {
     /** A progress line (or several), each led by `formyl: `. */
@@ -2267,6 +3909,16 @@ ${delimiter2}
 var DEFAULT_API_URL = "https://api.formyl.ai";
 var DEFAULT_CONSOLE_URL = "https://console.formyl.ai";
 var FORK_NOTICE = "no FORMYL api key: pull requests from forks can't read secrets; the eval did not run";
+var FORK_CHECK_NOTICE = "a pull request from a fork gets no formyl check: GitHub gives its workflow a read-only token, which can't post one";
+var CHECKS_WRITE = "formyl can't post its check: give the workflow checks: write";
+var STATUSES_WRITE = "formyl can't post its status: the token needs statuses: write (the job's permissions)";
+var reportCheckName = (checkName) => `${checkName} / report`;
+var NO_EVALUATION = "no evaluation of this commit yet";
+var LABEL_ACTIONS = /* @__PURE__ */ new Set(["labeled", "unlabeled"]);
+var LABEL_COLOR = "bfd4f2";
+var LABEL_DESCRIPTION = "Accepts formyl's red check: gray, not proven, and recorded on the run";
+var EVENTS_LAG_MS = 3e3;
+var LABEL_ROUNDS = 3;
 var TARGET_WARNING = "pull_request_target runs with the base repository\u2019s secrets and a write token: checking out and running a pull request's code there gives it both. This Action is meant for pull_request; see its README.";
 var CASE_TABLES = 5;
 var CASES_EACH = 10;
@@ -2299,22 +3951,33 @@ async function runAction(io) {
     return 1;
   }
   if (event.name === "pull_request_target") wf.warning(TARGET_WARNING);
-  if (!inputs.apiKey) {
-    wf.output("gate-failed", "false");
-    if (event.pr && fromFork(event.pr)) {
-      wf.notice(FORK_NOTICE);
-      wf.summary(`### formyl eval of ${md(inputs.datasetText)}: not run
-
-${FORK_NOTICE}
-`);
+  if (event.name === "merge_group") return mergeQueue(wf, inputs, event, io);
+  const labelEvent = !!event.pr && LABEL_ACTIONS.has(event.action ?? "");
+  if (labelEvent && event.pr) {
+    if (fromFork(event.pr)) {
+      wf.output("gate-failed", "false");
+      if (inputs.apiKey) wf.notice(FORK_CHECK_NOTICE);
+      else {
+        wf.notice(FORK_NOTICE);
+        wf.summary(renderComment(forkReport(inputs, now())));
+      }
       return 0;
     }
-    wf.error(
-      "api-key is empty: give it a formyl API key with the read and write scopes from a secret (api-key: ${{ secrets.FORMYL_API_KEY }}). Only a pull request from a fork, which gets no secrets, passes without one, the eval not run."
-    );
-    return 1;
+    if (event.label !== ACCEPT_LABEL) {
+      wf.log(
+        `the label ${terminalText(JSON.stringify(event.label ?? ""))} isn't ${ACCEPT_LABEL}: the ${terminalText(inputs.checkName)} check stays as it is`
+      );
+      return 0;
+    }
   }
-  const marker = commentMarker(inputs.project, inputs.datasetText);
+  const github = event.pr && inputs.githubToken ? createGithub({
+    apiUrl: inputs.githubApiUrl,
+    token: inputs.githubToken,
+    repository: event.pr.baseRepo,
+    version: VERSION,
+    ...io.githubFetch ? { fetch: io.githubFetch } : {}
+  }) : null;
+  const marker = commentMarker(inputs.project, inputs.datasetText, inputs.checkName);
   const report = {
     marker,
     dataset: inputs.datasetText,
@@ -2324,28 +3987,160 @@ ${FORK_NOTICE}
     warnings: [],
     now: now()
   };
+  if (!inputs.apiKey) {
+    wf.output("gate-failed", "false");
+    if (event.pr && fromFork(event.pr)) {
+      wf.notice(FORK_NOTICE);
+      wf.summary(renderComment(forkReport(inputs, now())));
+      return 0;
+    }
+    const problem = "api-key is empty: give it a formyl API key with the read and write scopes from a secret (api-key: ${{ secrets.FORMYL_API_KEY }}). Only a pull request from a fork, which gets no secrets, passes without one, the eval not run.";
+    wf.error(problem);
+    if (event.pr && !labelEvent)
+      await postCheck(wf, github, inputs, event.pr, { ...report, status: "error", reasons: [problem] });
+    return 1;
+  }
   const baseUrl = io.env.FORMYL_API_URL || DEFAULT_API_URL;
   const consoleUrl = io.env.FORMYL_CONSOLE_URL || DEFAULT_CONSOLE_URL;
-  let exitCode = 0;
-  try {
+  const apiFor = () => {
     try {
       new URL(baseUrl);
     } catch {
       throw new UsageError(`FORMYL_API_URL is not a URL: ${JSON.stringify(baseUrl)}`);
     }
-    const api = createApi({ baseUrl, apiKey: inputs.apiKey, ...io.fetch ? { fetch: io.fetch } : {} });
-    exitCode = await evaluate({ io, wf, inputs, event, api, consoleUrl, report, now });
+    return createApi({ baseUrl, apiKey: inputs.apiKey, ...io.fetch ? { fetch: io.fetch } : {} });
+  };
+  if (labelEvent)
+    try {
+      return await onLabel({ io, wf, inputs, event, api: apiFor(), github, consoleUrl, report, now });
+    } catch (e) {
+      wf.error(`the ${inputs.checkName} check is left as it is: ${message(e)}`);
+      wf.output("gate-failed", "false");
+      return 1;
+    }
+  let ctx;
+  let judged2;
+  try {
+    ctx = { io, wf, inputs, event, api: apiFor(), github, consoleUrl, report, now };
+    judged2 = await evaluate(ctx);
   } catch (e) {
     report.status = "error";
     report.reasons = [message(e)];
+    delete report.decision;
     const url = e.runUrl;
     if (url && !report.run) report.run = { name: "the run", url };
     wf.error(message(e));
     wf.output("gate-failed", "false");
-    exitCode = 1;
+    await publish(wf, github, inputs, event, report);
+    return 1;
   }
-  await publish(io, wf, inputs, event, report);
-  return exitCode;
+  return conclude(ctx, judged2);
+}
+var MERGE_QUEUE_TITLE = "Judged on the pull request";
+var mergeQueueSentence = (checkName) => `formyl doesn't run the eval in the merge queue. The pull request's own ${code(checkName)} check decided: it let the pull request in.`;
+async function mergeQueue(wf, inputs, event, io) {
+  const summary = mergeQueueSentence(inputs.checkName);
+  wf.summary(summary);
+  wf.output("gate-failed", "false");
+  const github = inputs.githubToken ? createGithub({
+    apiUrl: inputs.githubApiUrl,
+    token: inputs.githubToken,
+    repository: event.repository,
+    version: VERSION,
+    ...io.githubFetch ? { fetch: io.githubFetch } : {}
+  }) : null;
+  await postCheckOn(
+    wf,
+    github,
+    inputs,
+    event.mergeGroup?.headSha ?? "",
+    { conclusion: "neutral", title: MERGE_QUEUE_TITLE, summary },
+    { runUrl: null, description: MERGE_QUEUE_TITLE }
+  );
+  return 0;
+}
+var BasePolicyUnread = class extends PolicyError {
+  name = "BasePolicyUnread";
+  hint;
+  constructor(problem, hint) {
+    super(POLICY_FILE, null, problem);
+    this.hint = hint;
+  }
+};
+var UNREAD_WHY = `formyl couldn't read ${POLICY_FILE} at the base commit, which sets the limits and the mode, so the check fails rather than skip them.`;
+var NOT_PERMITTED = /Resource not accessible by integration/i;
+var problemOf = (e) => e.message.slice((e.line === null ? `${e.path}: ` : `${e.path} line ${e.line}: `).length);
+async function basePolicy(github, pr, local) {
+  const at2 = `the base commit ${pr.baseSha.slice(0, 7) || "(none)"}${pr.baseRef ? ` on ${pr.baseRef}` : ""}`;
+  const where2 = `(the file at ${at2}, which sets the limits and the mode)`;
+  const refuse = (problem, line = null) => new PolicyError(POLICY_FILE, line, `${problem} ${where2}`);
+  const unread = (problem, hint = false) => new BasePolicyUnread(`can't be read: ${problem} ${where2}`, hint);
+  if (!github)
+    return local === null ? null : unread("github-token is empty");
+  if (!pr.baseSha) return unread("the event names no base commit");
+  let file;
+  try {
+    file = await github.fileAt(pr.baseSha, POLICY_FILE);
+  } catch (e) {
+    const hint = e instanceof GithubError && e.status === 403 && NOT_PERMITTED.test(e.message);
+    return unread(`${e.message}${hint ? ". The token (github-token) needs contents: read" : ""}`, hint);
+  }
+  if (file === null) return null;
+  const tooLarge = `larger than 64 KiB (${MAX_BYTES} bytes); a policy file is at most that`;
+  if (file.size > MAX_BYTES || file.bytes === null || file.bytes.length > MAX_BYTES) return refuse(tooLarge);
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(file.bytes);
+  } catch {
+    return refuse("isn't UTF-8 text");
+  }
+  try {
+    return parsePolicy(text, POLICY_FILE);
+  } catch (e) {
+    if (e instanceof PolicyError) return refuse(problemOf(e), e.line);
+    throw e;
+  }
+}
+var rulesOf = (p) => JSON.stringify({
+  mode: p?.mode ?? "enforce",
+  limits: (p?.limits ?? []).map(({ line: _, ...l }) => JSON.stringify(l)).sort()
+});
+function mergePolicies(base, own) {
+  if (base instanceof PolicyError) return { policy: base, changed: false };
+  if (own instanceof PolicyError) return { policy: own, changed: false };
+  if (base === null && own === null) return { policy: null, changed: false };
+  return {
+    policy: {
+      version: 1,
+      mode: base?.mode ?? "enforce",
+      limits: base?.limits ?? [],
+      exceptions: own?.exceptions ?? [],
+      path: POLICY_FILE
+    },
+    changed: rulesOf(base) !== rulesOf(own)
+  };
+}
+async function policyFor(ctx) {
+  const own = await readPolicy(ctx.io.cwd, ctx.io.env);
+  if (!ctx.event.pr) return { policy: own, changed: false };
+  if (!ctx.github && own === null) ctx.wf.warning(BASE_UNREAD_WARNING);
+  return mergePolicies(await basePolicy(ctx.github, ctx.event.pr, own), own);
+}
+function limitedOnly(c, limited, named2) {
+  const one = (a, b) => a === b || c.scorers.some(
+    (s) => isNamed({ ...s.scorer, valueType: s.valueType }, [a]) && isNamed({ ...s.scorer, valueType: s.valueType }, [b])
+  );
+  return limited.filter((l) => !named2.some((n) => one(n, l)));
+}
+var BASE_UNREAD_WARNING = "github-token is empty: the base's .formyl/policy.yml wasn't read, so no limits were applied";
+var STATUS_OF = { green: "passed", gray: "gray", red: "failed" };
+function reasonsOf(d, none) {
+  return [
+    ...d.error ? [d.error.message] : [],
+    ...d.failures.map(
+      (f) => f.kind === "unsent" ? `${f.text} (in the log)` : f.kind === "no_baseline" && none ? `${none}, and require-baseline asks for one` : f.text
+    )
+  ];
 }
 async function evaluate(ctx) {
   const { io, wf, inputs, event, api, report } = ctx;
@@ -2390,6 +4185,9 @@ async function evaluate(ctx) {
     throw new Interrupted(
       `interrupted: the run stays running with the outputs it has (${result.url}). Finish it with formyl eval --project ${inputs.project} --resume ${result.run.id} -- bash -c '<command>'`
     );
+  const today = todayUtc(ctx.now().getTime());
+  const { policy, changed } = await policyFor(ctx);
+  const unsent = result.problems.length;
   const baseRef = event.pr?.baseRef || void 0;
   const compare = (baseline) => compareWithBaseline(
     api,
@@ -2409,6 +4207,9 @@ async function evaluate(ctx) {
       workspace: result.workspace,
       ...inputs.allowUncompared ? { allowUncompared: true } : {},
       allowUncomparedName: "allow-uncompared",
+      policy,
+      today,
+      unsent,
       ...signal ? { signal } : {}
     },
     wf.log
@@ -2428,52 +4229,420 @@ async function evaluate(ctx) {
     }
   } else {
     compared = await compare({ kind: "default-branch" });
-    if (!compared.found && baseRef)
-      compared = {
-        found: false,
-        none: `no baseline: ${result.dataset.name}@${result.dataset.version} has no finished run on ${baseRef} (the branch this pull request merges into)`
-      };
+    if (!compared.found && baseRef) compared = { found: false, none: noBaselineOn(result.dataset, baseRef) };
   }
-  let gate2;
-  if (!compared.found) {
-    report.noBaseline = compared.none;
-    if (inputs.requireBaseline)
-      gate2 = { failed: true, reasons: [`${compared.none}, and require-baseline asks for one`], notes: [] };
-    else {
-      gate2 = { failed: false, reasons: [], notes: [] };
-      wf.notice(`${compared.none}. Nothing to compare; the check passes (require-baseline makes it fail).`);
-    }
-    wf.output("comparison-json", "");
-  } else {
-    gate2 = compared.gate;
-    const { comparison } = compared;
-    const c = comparison.candidates[0];
-    report.compared = {
-      comparison,
-      named: inputs.scorers,
-      narrowed: compared.narrowed,
-      baselineUrl: runUrl(ctx.consoleUrl, inputs.project, comparison.baseline.id, result.workspace),
-      comparisonUrl: compared.url,
-      ...baselineLabel ? { baselineLabel } : {},
-      cases: await caseTables(api, comparison.baseline.id, result.run.id, c, inputs.scorers, wf)
-    };
-    const stale = staleWarning(comparison.baseline.finishedAt, ctx.now());
-    if (stale) report.warnings.push(stale);
-    report.notes.push(...unnamedWorse(c, inputs.scorers));
-    wf.output("comparison-json", JSON.stringify(comparison));
-  }
-  report.notes.unshift(...gate2.notes);
-  report.reasons = [...gate2.reasons];
-  if (result.problems.length > 0)
-    report.reasons.push(`${result.problems.length} values the command wrote could not be sent (in the log)`);
-  report.status = report.reasons.length > 0 ? "failed" : "passed";
-  wf.output("gate-failed", String(gate2.failed));
-  for (const n of report.notes) wf.notice(n);
-  for (const w of report.warnings) wf.warning(w);
-  for (const r of report.reasons) wf.error(r);
-  return report.reasons.length > 0 ? 1 : 0;
+  return judge(ctx, {
+    run: { id: result.run.id, dataset: result.dataset, workspace: result.workspace },
+    compared,
+    policy,
+    changed,
+    unsent,
+    today,
+    ...baselineLabel ? { baselineLabel } : {}
+  });
 }
-function unnamedWorse(c, named2) {
+var noBaselineOn = (dataset, baseRef) => `no baseline: ${dataset.name}@${dataset.version} has no finished run on ${baseRef} (the branch this pull request merges into)`;
+async function judge(ctx, q) {
+  const { wf, inputs, api, report } = ctx;
+  const { compared, policy, changed, unsent, today } = q;
+  const limits = limitedNames(policy instanceof PolicyError ? null : policy);
+  const fill = (d, none, extra2) => {
+    report.decision = d;
+    if (policy instanceof BasePolicyUnread && report.explanation) {
+      report.unread = { hint: policy.hint };
+      report.explanation.why = UNREAD_WHY;
+    }
+    report.notes = [...d.gate.notes, ...extra2];
+    report.reasons = reasonsOf(d, none);
+    if (unsent > 0) report.unsent = unsent;
+    report.status = STATUS_OF[d.colour];
+    return d;
+  };
+  const base = {
+    runId: q.run.id,
+    baselineLabel: q.baselineLabel ?? null,
+    unsent,
+    policy
+  };
+  if (!compared.found) {
+    const none = compared.none;
+    wf.output("comparison-json", "");
+    return {
+      ...base,
+      baselineRunId: null,
+      none,
+      decideWith: (acceptedBy) => {
+        const d = decideNoBaseline({
+          none,
+          requireBaseline: inputs.requireBaseline,
+          policy,
+          unsent,
+          today,
+          policyChanged: changed,
+          acceptedBy
+        });
+        report.explanation = explainNoBaseline(none, d, { names: ACTION_NAMES });
+        return fill(d, none, []);
+      }
+    };
+  }
+  const { comparison } = compared;
+  const c = comparison.candidates[0];
+  const judged2 = compared.judged;
+  report.compared = {
+    comparison,
+    named: judged2,
+    limited: { scorers: limitedOnly(c, compared.limited, inputs.scorers), metrics: limits.metrics },
+    narrowed: compared.narrowed,
+    baselineUrl: runUrl(ctx.consoleUrl, inputs.project, comparison.baseline.id, q.run.workspace),
+    comparisonUrl: compared.url,
+    ...q.baselineLabel ? { baselineLabel: q.baselineLabel } : {},
+    cases: await caseTables(api, comparison.baseline.id, q.run.id, c, judged2, wf)
+  };
+  const stale = staleWarning(comparison.baseline.finishedAt, ctx.now());
+  if (stale) report.warnings.push(stale);
+  const extra = unnamedWorse(c, judged2, limits.metrics);
+  wf.output("comparison-json", JSON.stringify(comparison));
+  return {
+    ...base,
+    // The run the Action asked to compare with (api answers the same one as the comparison's baseline).
+    baselineRunId: compared.baseline.id,
+    none: null,
+    decideWith: (acceptedBy) => {
+      const d = decide(c, {
+        named: inputs.scorers,
+        policy,
+        missing: compared.missing,
+        unsent,
+        ...inputs.allowUncompared ? { allowUncompared: true } : {},
+        allowUncomparedName: "allow-uncompared",
+        today,
+        policyChanged: changed,
+        acceptedBy
+      });
+      report.explanation = explainComparison(c, inputs.scorers, d, {
+        missing: compared.missing,
+        names: ACTION_NAMES
+      });
+      return fill(d, null, extra);
+    }
+  };
+}
+async function finish(ctx, judged2, decision) {
+  const { wf, event, api, io, report } = ctx;
+  if (judged2.none !== null && decision.colour !== "red")
+    wf.notice(`${judged2.none}. Nothing to compare; the check is gray, not green (require-baseline makes it red).`);
+  wf.output("gate-failed", String(failsCheck(decision)));
+  for (const n of report.notes) wf.notice(n);
+  for (const n of decision.notes) wf.notice(n);
+  for (const e of decision.unused)
+    wf.warning(
+      `unused exception in ${POLICY_FILE}${e.line === null ? "" : ` line ${e.line}`}: it matched nothing; remove it if it's no longer needed`
+    );
+  for (const w of report.warnings) wf.warning(w);
+  for (const r of report.reasons) (decision.colour === "red" ? wf.error : wf.warning)(r);
+  if (judged2.policy !== null || decision.why === "accepted") {
+    const pr = event.pr;
+    const signal = io.signal;
+    try {
+      await recordAcceptance(api, judged2.runId, decision, {
+        ...pr ? { pullRequest: { repository: pr.baseRepo, number: pr.number, headSha: pr.headSha } } : {},
+        ...judged2.baselineRunId ? { baselineRunId: judged2.baselineRunId } : {},
+        log: (line) => {
+          if (line.startsWith("note: ")) wf.notice(line.slice("note: ".length));
+          else if (line.startsWith("warning: ")) wf.warning(line.slice("warning: ".length));
+          else wf.log(line);
+        },
+        ...signal ? { signal } : {}
+      });
+    } catch (e) {
+      wf.warning(`this result wasn't recorded on the run: ${message(e)}`);
+    }
+  }
+  return decision.colour === "red" ? 1 : 0;
+}
+function pairMac(key, at2, p) {
+  const fields = [
+    "formyl-pair/1",
+    at2.repository,
+    at2.pr,
+    at2.marker,
+    at2.check,
+    p.head,
+    p.baseline,
+    p.candidate,
+    p.unsent,
+    p.baselineLabel
+  ];
+  return createHmac("sha256", key).update(JSON.stringify(fields), "utf8").digest("hex");
+}
+var sameMac = (a, b) => {
+  const x = Buffer.from(a, "hex");
+  const y = Buffer.from(b, "hex");
+  return x.length === y.length && x.length > 0 && timingSafeEqual(x, y);
+};
+async function labelled(ctx, pr) {
+  const { github, event, wf, io } = ctx;
+  if (!github) return { on: false, by: null };
+  try {
+    const labels = await github.listLabels(pr.number);
+    if (!labels.includes(ACCEPT_LABEL)) return { on: false, by: null };
+    if (event.action === "labeled" && event.label === ACCEPT_LABEL && event.sender)
+      return { on: true, by: event.sender };
+    let found = await github.labeledBy(pr.number, ACCEPT_LABEL);
+    if (found.login === null && found.complete) {
+      await (io.sleep ?? sleep)(EVENTS_LAG_MS);
+      found = await github.labeledBy(pr.number, ACCEPT_LABEL);
+    }
+    if (found.login === null)
+      wf.warning(
+        `the label ${ACCEPT_LABEL} is on, but formyl couldn't find who added it in the pull request's events${found.complete ? "" : " (there are too many to read)"}: not accepted`
+      );
+    return { on: true, by: found.login };
+  } catch (e) {
+    wf.warning(`the pull request's labels weren't read: ${message(e)}`);
+    return null;
+  }
+}
+var sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+async function settle(ctx, judged2, pr, written, rewrite, strict) {
+  const { wf, github, inputs, report } = ctx;
+  let seen = await labelled(ctx, pr);
+  if (!seen) {
+    if (strict) throw new FormylError("the pull request's labels couldn't be read");
+    seen = { on: false, by: null };
+  }
+  for (let round = 0; ; round++) {
+    const decision = judged2.decideWith(seen.by);
+    await postCheck(wf, github, inputs, pr, report);
+    const body = renderComment(report);
+    if (body !== written) {
+      await rewrite(body);
+      written = body;
+    }
+    if (round >= LABEL_ROUNDS) return decision;
+    const again = await labelled(ctx, pr);
+    if (!again || again.on === seen.on && again.by === seen.by) return decision;
+    seen = again;
+  }
+}
+function pairOf(ctx, pr, judged2) {
+  const p = {
+    head: pr.headSha,
+    baseline: judged2.baselineRunId,
+    candidate: judged2.runId,
+    unsent: judged2.unsent,
+    baselineLabel: judged2.baselineLabel
+  };
+  return {
+    ...p,
+    mac: pairMac(
+      ctx.inputs.apiKey,
+      { repository: pr.baseRepo, pr: pr.number, marker: ctx.report.marker, check: ctx.inputs.checkName },
+      p
+    )
+  };
+}
+async function ensureAcceptLabel(ctx, github) {
+  try {
+    if (await github.ensureLabel(ACCEPT_LABEL, LABEL_COLOR, LABEL_DESCRIPTION) === "created")
+      ctx.wf.log(`made the label ${ACCEPT_LABEL}`);
+  } catch (e) {
+    if (e instanceof GithubError && e.status === 403) ctx.report.labelMissing = true;
+    else ctx.wf.log(`the label ${ACCEPT_LABEL} wasn't made: ${message(e)}`);
+  }
+}
+async function conclude(ctx, judged2) {
+  const { wf, github, inputs, event, report } = ctx;
+  const pr = event.pr;
+  let decision = judged2.decideWith(null);
+  if (!pr) {
+    wf.summary(renderComment(report));
+    return finish(ctx, judged2, decision);
+  }
+  const live = github && !fromFork(pr) ? github : null;
+  if (live) {
+    const required2 = await requiredFor(wf, live, inputs.checkName, pr.baseRef);
+    if (required2) report.required = required2;
+    if (pr.headSha) report.pair = pairOf(ctx, pr, judged2);
+    if (acceptable(report)) await ensureAcceptLabel(ctx, live);
+  }
+  if (fromFork(pr)) wf.notice(FORK_CHECK_NOTICE);
+  const written = renderComment(report);
+  await comment(wf, github, pr, report, written);
+  if (live && pr.headSha)
+    decision = await settle(ctx, judged2, pr, written, (body) => comment(wf, live, pr, report, body), false);
+  else await postCheck(wf, github, inputs, pr, report);
+  wf.summary(renderComment(report));
+  return finish(ctx, judged2, decision);
+}
+async function trustedRuns(ctx, pr, pair) {
+  const { api, inputs } = ctx;
+  const get = async (id) => {
+    try {
+      return await api.getRun(id);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return null;
+      throw e;
+    }
+  };
+  const candidate = await get(pair.candidate);
+  if (!candidate) return `its candidate run ${pair.candidate} isn't one of this workspace's runs`;
+  const name = runName(pr.number);
+  if (candidate.name !== name) return `its candidate run ${pair.candidate} isn't this pull request's (${name})`;
+  if (candidate.status !== "finished") return `its candidate run ${pair.candidate} isn't finished`;
+  const wanted = inputs.dataset;
+  if (candidate.dataset.name !== wanted.name && candidate.dataset.id !== wanted.name || wanted.version !== void 0 && candidate.dataset.version !== wanted.version)
+    return `its candidate run ${pair.candidate} isn't of ${inputs.datasetText}`;
+  if (pair.baseline === null) return { candidate, baseline: null };
+  if (pair.baseline === pair.candidate) return "it compares a run with itself";
+  const baseline = await get(pair.baseline);
+  if (!baseline) return `its baseline run ${pair.baseline} isn't one of this workspace's runs`;
+  if (baseline.dataset.id !== candidate.dataset.id || baseline.dataset.version !== candidate.dataset.version)
+    return `its baseline run ${pair.baseline} is of another dataset version`;
+  if (baseline.status !== "finished") return `its baseline run ${pair.baseline} isn't finished`;
+  return { candidate, baseline };
+}
+async function notCheckedOut(io, pr) {
+  const env = commandEnv(io.env);
+  const head = await git2(io.cwd, env, ["rev-parse", "--verify", "-q", "HEAD"]);
+  if (!head.ok || !/^[0-9a-f]{40}$/.test(head.out))
+    return "there is no git checkout in the working directory (the label job needs git and actions/checkout)";
+  if (head.out === pr.headSha) return null;
+  const commit = await git2(io.cwd, env, ["cat-file", "commit", "HEAD"]);
+  const parents = commit.ok ? [...commit.out.matchAll(/^parent ([0-9a-f]{40})$/gm)].map((m) => m[1]) : [];
+  if (parents.length === 2 && parents[1] === pr.headSha) return null;
+  return `the checkout is ${head.out.slice(0, 7)}, neither the head commit ${pr.headSha.slice(0, 7)} nor its merge commit`;
+}
+async function scorersOf(api, project, run) {
+  const all = [];
+  for await (const s of paged(
+    (cursor) => api.listScorers(project, void 0, cursor, true),
+    (a) => a.scorers
+  ))
+    all.push(s);
+  return all.filter((s) => run.scorers.includes(s.id)).map(runScorerOf);
+}
+async function onLabel(ctx) {
+  const { wf, github, inputs, api, report, io } = ctx;
+  const pr = ctx.event.pr;
+  if (!github) throw new UsageError("github-token is empty: formyl can't read its comment or update its check");
+  if (!/^[0-9a-f]{40}$/.test(pr.headSha)) throw new UsageError("the event names no head commit");
+  const short = pr.headSha.slice(0, 7);
+  const found = await github.findComment(pr.number, report.marker);
+  const pair = found === null ? null : readPair(found);
+  if (!pair || pair.head !== pr.headSha) {
+    wf.error(
+      `${NO_EVALUATION} (${short}): the ${terminalText(inputs.checkName)} check is left as it is, and the job evaluating this commit reads the label before it posts the check`
+    );
+    wf.output("gate-failed", "false");
+    return 1;
+  }
+  const refuse = (why) => {
+    wf.error(
+      `the comment's record of what ${short} was compared on can't be used: ${why}. The ${terminalText(inputs.checkName)} check is left as it is. Re-run the workflow run that evaluated ${short} (not this label's run), or push a commit; then add the label again if it's still needed.`
+    );
+    wf.output("gate-failed", "false");
+    return 1;
+  };
+  const { mac, ...fields } = pair;
+  const at2 = { repository: pr.baseRepo, pr: pr.number, marker: report.marker, check: inputs.checkName };
+  if (!sameMac(pairMac(inputs.apiKey, at2, fields), mac))
+    return refuse("it isn't as formyl wrote it (or the api-key has changed since)");
+  const away = await notCheckedOut(io, pr);
+  if (away) {
+    wf.error(
+      `the label's job needs this pull request checked out (actions/checkout) to read its ${POLICY_FILE}: ${away}. The ${terminalText(inputs.checkName)} check is left as it is.`
+    );
+    wf.output("gate-failed", "false");
+    return 1;
+  }
+  const runs = await trustedRuns(ctx, pr, pair);
+  if (typeof runs === "string") return refuse(runs);
+  const { candidate } = runs;
+  const today = todayUtc(ctx.now().getTime());
+  const { policy, changed } = await policyFor(ctx);
+  if (policy instanceof BasePolicyUnread) throw new FormylError(policy.message);
+  const dataset = candidate.dataset;
+  const workspace = await api.workspacePublicId();
+  const signal = io.signal;
+  const compared = pair.baseline === null ? { found: false, none: noBaselineOn(dataset, pr.baseRef) } : await compareWithBaseline(
+    api,
+    {
+      project: inputs.project,
+      runId: candidate.id,
+      dataset,
+      scorers: await scorersOf(api, inputs.project, candidate),
+      named: inputs.scorers,
+      baseline: { kind: "run", id: pair.baseline },
+      ...pr.baseRef ? { baselineBranch: pr.baseRef } : {},
+      cwd: io.cwd,
+      env: io.env,
+      scoresTimeoutMs: inputs.scoresTimeoutMs,
+      scoresTimeoutName: "scores-timeout",
+      consoleUrl: ctx.consoleUrl,
+      workspace,
+      ...inputs.allowUncompared ? { allowUncompared: true } : {},
+      allowUncomparedName: "allow-uncompared",
+      policy,
+      today,
+      unsent: pair.unsent,
+      ...signal ? { signal } : {}
+    },
+    wf.log
+  );
+  const url = runUrl(ctx.consoleUrl, inputs.project, candidate.id, workspace);
+  report.run = { name: candidate.name, url };
+  report.dataset = `${dataset.name}@${dataset.version}`;
+  report.head = pr.headSha;
+  report.pair = pair;
+  wf.output("run-id", candidate.id);
+  wf.output("run-url", url);
+  wf.log(`deciding ${short} again on run ${terminalText(candidate.name)} (${url}), without running anything`);
+  const judged2 = await judge(ctx, {
+    run: { id: candidate.id, dataset, workspace },
+    compared,
+    policy,
+    changed,
+    unsent: pair.unsent,
+    today,
+    ...pair.baselineLabel ? { baselineLabel: pair.baselineLabel } : {}
+  });
+  const required2 = await requiredFor(wf, github, inputs.checkName, pr.baseRef);
+  if (required2) report.required = required2;
+  const rewrite = async (body) => {
+    try {
+      const now = await github.findComment(pr.number, report.marker);
+      if (now !== null && readPair(now)?.head !== pr.headSha) {
+        wf.log("the comment is about another commit now: it's left as it is");
+        return;
+      }
+    } catch (e) {
+      wf.warning(`couldn't read the comment on the pull request: ${message(e)}`);
+      return;
+    }
+    await comment(wf, github, pr, report, body);
+  };
+  const decision = await settle(ctx, judged2, pr, null, rewrite, true);
+  wf.summary(renderComment(report));
+  return finish(ctx, judged2, decision);
+}
+function forkReport(inputs, now) {
+  return {
+    marker: commentMarker(inputs.project, inputs.datasetText, inputs.checkName),
+    dataset: inputs.datasetText,
+    status: "skipped",
+    reasons: [],
+    notes: [],
+    warnings: [],
+    explanation: explainSkipped(
+      "the eval did not run, so nothing was compared: a pull request from a fork can't read secrets, so there is no FORMYL api key.",
+      "A skipped eval doesn't fail the check, and isn't proof of no change: run the eval for this pull request yourself once you have read its code."
+    ),
+    now
+  };
+}
+function unnamedWorse(c, named2, limitedMetrics) {
   const notes = [];
   for (const s of c.scorers)
     if (s.presentIn === "both" && s.verdict?.kind === "worse" && !isNamed({ ...s.scorer, valueType: s.valueType }, named2))
@@ -2481,7 +4650,7 @@ function unnamedWorse(c, named2) {
         `${s.scorer.name} is worse, but scorers doesn't name it, so it doesn't fail the check: ${describeVerdict(s.verdict)}`
       );
   for (const m of c.metrics)
-    if (!m.builtIn && m.presentIn === "both" && m.verdict?.kind === "worse")
+    if (!m.builtIn && !limitedMetrics.includes(m.metric) && m.presentIn === "both" && m.verdict?.kind === "worse")
       notes.push(`the metric ${m.metric} is worse (a metric doesn't fail the check): ${describeVerdict(m.verdict)}`);
   return notes;
 }
@@ -2510,7 +4679,7 @@ async function caseTables(api, baseline, candidate, c, named2, wf) {
 }
 function git2(cwd, env, args) {
   return new Promise(
-    (done) => execFile2(
+    (done) => execFile3(
       "git",
       ["-c", "core.hooksPath=/dev/null", ...args],
       { cwd, env, timeout: 3e5 },
@@ -2552,9 +4721,9 @@ function runScript(script, cwd, env, log, signal) {
     pipe(child.stdout);
     pipe(child.stderr);
     child.on("error", () => done(-1));
-    child.on("close", (code) => {
+    child.on("close", (code2) => {
       signal?.removeEventListener("abort", onAbort);
-      done(code ?? -1);
+      done(code2 ?? -1);
     });
   });
 }
@@ -2608,8 +4777,8 @@ async function rerunBase(ctx, result, pr, command) {
         `baseline rerun: couldn't fetch the base commit ${short} from origin (${fetched.out}). In a private repository actions/checkout must keep its credentials (persist-credentials: true, its default).`
       );
   }
-  const dir = await mkdtemp2(join3(io.env.RUNNER_TEMP || tmpdir2(), "formyl-base-"));
-  const tree = join3(dir, "tree");
+  const dir = await mkdtemp2(join4(io.env.RUNNER_TEMP || tmpdir2(), "formyl-base-"));
+  const tree = join4(dir, "tree");
   const added = await git2(io.cwd, env, ["worktree", "add", "--detach", tree, sha]);
   if (!added.ok) {
     await rm3(dir, { recursive: true, force: true });
@@ -2618,9 +4787,9 @@ async function rerunBase(ctx, result, pr, command) {
   try {
     if (inputs.baseSetup.trim()) {
       wf.log(`base-setup in the base commit ${short}`);
-      const code = await runScript(inputs.baseSetup, tree, env, wf.log, signal);
+      const code2 = await runScript(inputs.baseSetup, tree, env, wf.log, signal);
       if (signal?.aborted) throw new Interrupted("interrupted during base-setup");
-      if (code !== 0) throw new FormylError(`base-setup exited ${code} in the base commit ${short}'s work tree`);
+      if (code2 !== 0) throw new FormylError(`base-setup exited ${code2} in the base commit ${short}'s work tree`);
     }
     wf.log(`running the base commit ${short}`);
     const base = await runEval(
@@ -2668,27 +4837,73 @@ async function rerunBase(ctx, result, pr, command) {
     await rm3(dir, { recursive: true, force: true });
   }
 }
-async function publish(io, wf, inputs, event, report) {
+async function requiredFor(wf, github, check, base) {
+  if (!base) return void 0;
+  try {
+    const contexts = await github.requiredChecks(base);
+    if (contexts && contexts.length > 0 && !contexts.includes(check)) return { check, base };
+  } catch (e) {
+    wf.log(`the checks ${base} requires weren't read: ${message(e)}`);
+  }
+  return void 0;
+}
+async function postCheck(wf, github, inputs, pr, report) {
+  if (fromFork(pr)) return;
+  await postCheckOn(wf, github, inputs, pr.headSha, checkOf(report), { runUrl: report.run?.url ?? null });
+}
+async function postCheckOn(wf, github, inputs, sha, check, opts) {
+  if (!github) {
+    wf.warning("formyl can't post its check: github-token is empty");
+    return;
+  }
+  if (!sha) {
+    wf.warning("formyl can't post its check: the event names no head commit");
+    return;
+  }
+  const name = reportCheckName(inputs.checkName);
+  let url = opts.runUrl;
+  try {
+    const done = await github.postCheck(sha, name, check);
+    if (done.url) url = done.url;
+    wf.log(`check ${name} ${done.action} on ${sha.slice(0, 7)}: ${check.conclusion}`);
+  } catch (e) {
+    if (e instanceof GithubError && e.status === 403) wf.warning(`${CHECKS_WRITE} (GitHub answered ${e.message})`);
+    else wf.warning(`formyl can't post its check: ${message(e)}`);
+  }
+  const status = statusFor(check, url);
+  if (opts.description !== void 0) status.description = opts.description;
+  try {
+    await github.postStatus(sha, inputs.checkName, status);
+    wf.log(`status ${inputs.checkName} on ${sha.slice(0, 7)}: ${status.state} (${status.description})`);
+  } catch (e) {
+    if (e instanceof GithubError && e.status === 403) wf.warning(`${STATUSES_WRITE} (GitHub answered ${e.message})`);
+    else wf.warning(`formyl can't post its status: ${e instanceof GithubError ? e.message : message(e)}`);
+  }
+}
+async function publish(wf, github, inputs, event, report) {
+  const pr = event.pr;
+  if (pr && github && !fromFork(pr)) {
+    const required2 = await requiredFor(wf, github, inputs.checkName, pr.baseRef);
+    if (required2) report.required = required2;
+  }
   const body = renderComment(report);
   wf.summary(body);
-  if (!event.pr) return;
-  if (!inputs.githubToken) {
+  if (!pr) return;
+  if (fromFork(pr)) wf.notice(FORK_CHECK_NOTICE);
+  await comment(wf, github, pr, report, body);
+  await postCheck(wf, github, inputs, pr, report);
+}
+async function comment(wf, github, pr, report, body) {
+  if (!github) {
     wf.warning("couldn't comment on the pull request: github-token is empty");
     return;
   }
   try {
-    const github = createGithub({
-      apiUrl: inputs.githubApiUrl,
-      token: inputs.githubToken,
-      repository: event.pr.baseRepo,
-      version: VERSION,
-      ...io.githubFetch ? { fetch: io.githubFetch } : {}
-    });
-    const done = await github.upsertComment(event.pr.number, report.marker, body);
+    const done = await github.upsertComment(pr.number, report.marker, body);
     wf.log(`comment ${done.action}: ${done.url}`);
     if (done.author !== done.expected)
       wf.warning(
-        `the comment was written as ${done.author}, but the Action looks for its comment by ${done.expected}, so the next run will add another: use the job token (the default github-token) or a personal token`
+        `the comment was written as ${done.author}, but the Action looks for its comment by ${done.expected}, so the next run will add another: github-token must be the default, the workflow's own token`
       );
   } catch (e) {
     wf.warning(
@@ -2715,8 +4930,8 @@ runAction({
   write: (text) => process.stdout.write(text),
   signal: controller.signal
 }).then(
-  (code) => {
-    process.exitCode = code;
+  (code2) => {
+    process.exitCode = code2;
   },
   (e) => {
     process.stdout.write(`::error::${escapeData(e instanceof Error ? e.stack ?? e.message : String(e))}

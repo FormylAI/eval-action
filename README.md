@@ -1,37 +1,49 @@
 # formyl eval: the GitHub Action
 
 Runs your agent over a [formyl](https://formyl.ai) dataset on each pull request, compares the run with a baseline,
-comments the verdicts on the pull request, and fails the check when a scorer you name is worse.
+comments the verdicts on the pull request, and posts a status, `formyl`, on its head commit: green, gray or red, with
+its report beside it, the check `formyl / report`. It's red on a real regression, or when a quality limit you set isn't
+proven. When there's nothing to compare against, it's gray: it says so rather than passing.
 
 It runs your command as `formyl eval` does (the same engine, bundled: nothing is fetched from a registry in your CI),
-and applies the same gate.
+and applies the same gate and the same `.formyl/policy.yml`.
+
+The workflow is two files. The first runs the eval:
 
 ```yaml
+# .github/workflows/eval.yml
 name: eval
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened]
   push:
     branches: [main] # keeps a fresh baseline on the default branch
+  merge_group: # a merge queue's formyl status (below)
 
 permissions:
-  contents: read
-  pull-requests: write # the comment
+  contents: read # the checkout, and the base commit's .formyl/policy.yml
+  pull-requests: write # the comment, and the formyl: accept label
+  checks: write # the report, the formyl / report check
+  statuses: write # the formyl status, the one to require
 
 # A new push to a pull request cancels its eval still running (that run stays running in formyl, unfinished).
 concurrency:
-  group: formyl-eval-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-formyl-eval-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  eval:
+  eval: # not formyl: that's the status's name
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # A merge queue's run evaluates nothing, so the setup is skipped there.
       - uses: actions/setup-node@v5
+        if: github.event_name != 'merge_group'
         with:
           node-version: 24
       - run: npm ci
+        if: github.event_name != 'merge_group'
       - uses: FormylAI/eval-action@v0
         with:
           project: support
@@ -47,13 +59,273 @@ jobs:
           FORMYL_INGEST_KEY: ${{ secrets.FORMYL_INGEST_KEY }}
 ```
 
-Pin the Action to a full commit SHA if your policy asks for it; `v0` moves to each `0.x.y` release.
+The second handles the `formyl: accept` label (below):
+
+```yaml
+# .github/workflows/eval-label.yml
+name: eval-label
+
+on:
+  pull_request:
+    types: [labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+  statuses: write
+
+# Each label has a group of its own: another label's run can't replace a formyl: accept run waiting its turn. A label's
+# run never cancels one in progress; a newer event for the same label replaces one still waiting. A label's run that
+# waits behind one of the same label reads the labels when it starts, so it decides by the labels as they are, not by
+# its own event.
+concurrency:
+  group: ${{ github.workflow }}-formyl-eval-${{ github.event.pull_request.number }}-${{ format('label-{0}', github.event.label.name) }}
+  cancel-in-progress: false
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      # The label's run reads the pull request's .formyl/policy.yml from the checkout.
+      - uses: actions/checkout@v5
+      # The same inputs as the eval job's: this run decides again on that job's runs.
+      - uses: FormylAI/eval-action@v0
+        with:
+          project: support
+          dataset: refunds
+          command: node agent.ts
+          scorers: |
+            accuracy
+            tone
+          api-key: ${{ secrets.FORMYL_API_KEY }}
+```
+
+The label's job runs nothing, so it needs no setup and none of your agent's keys. **Its inputs must match the eval
+job's** (`project`, `dataset`, `scorers`, `check-name` and the rest): it decides again on the runs that job made, as
+that job would decide. Keep `actions/checkout`: without a checkout the label's run refuses, and leaves the status as it
+is.
+
+**Why label events have their own file.** In the eval's workflow, every label added or removed (any label, not only
+formyl's) would start a new run of it on the same commit, paying for its setup for nothing. The required status
+doesn't depend on this. But GitHub drops a check run made by a workflow that runs again on the same commit, so the
+report, `formyl / report`, would vanish from the pull request's checks until the next push.
+
+Pin the Action to a full commit SHA if your rules ask for it; `v0` moves to each `0.x.y` release.
+
+**Skipping setup in the merge queue.** A merge queue's run evaluates nothing: the Action only posts its status (see
+[Merge queues](#merge-queues)). So give each expensive step before it (installing, building, starting services) this
+`if:`:
+
+```yaml
+if: github.event_name != 'merge_group'
+```
 
 ## Permissions
 
-The comment is written with `github-token` (the job's `GITHUB_TOKEN` by default), which needs
-**`pull-requests: write`**. Without it the Action warns, writes the comparison to the job summary, and the gate still
-decides the check.
+The Action writes with `github-token`, the job's `GITHUB_TOKEN` by default. The workflow's `permissions` give it:
+
+| Permission | What it's for | Without it |
+| --- | --- | --- |
+| `contents: read` | `actions/checkout`; the base commit's `.formyl/policy.yml`, read through GitHub's API; the base branch's required checks | in a private repository the checkout fails and nothing is posted (a required `formyl` waits). Where the checkout still works, `formyl` is red: `Failed: can't read .formyl/policy.yml at the base commit (github-token needs contents: read)` |
+| `pull-requests: write` | the comment; the pull request's labels, and who added one; making the `formyl: accept` label | the Action warns, and the job summary has the comparison. With no comment, the label has nothing to decide again on |
+| `statuses: write` | the `formyl` status, the one to require | the Action warns (`formyl can't post its status: the token needs statuses: write (the job's permissions)`), and a required `formyl` waits |
+| `checks: write` | the report, the `formyl / report` check | the Action warns (`formyl can't post its check: give the workflow checks: write`); the status is still posted, its link going to formyl's run |
+
+**`github-token` must be the default, the workflow's own token.** No other token works: a personal token can't post the
+report (GitHub lets only apps post a check run), and another app's token comments as its own bot, which the Action
+doesn't find again, so each run adds a comment and the accept label can't decide. (A bot that *adds the label* is another matter: see
+[Accepting a result](#accepting-a-result-the-formyl-accept-label).)
+
+## Green, gray and red
+
+formyl's result is one of three colours. Each means one thing. You require the status `formyl`; you read the report,
+the check `formyl / report`:
+
+| Colour | The status `formyl` (required) | The report `formyl / report` | Merge | When |
+| --- | --- | --- | --- | --- |
+| Green | `success` | `success` | allowed | every limit proven, no regression, nothing formyl couldn't judge; or no limits set and the gate passes |
+| Gray | `success`, its description starting `Gray:` | `neutral` | allowed | merge allowed, **not proven**: no baseline to compare against ("Limits not tested"); accepted by the label ("Accepted by @login, not proven"); passed by an exception in the policy file; or a failure let pass by the policy file's `mode: warn` |
+| Red | `failure` | `failure` | blocked | a limit not proven, a real regression, or something formyl couldn't judge |
+
+- **The status's description says the outcome**, the report's title: `Passed: inconclusive`, `Failed: limit not
+  proven`, `Gray: Accepted by @login, not proven`. Gray says `Gray:` first, so a reader of the required checks can tell
+  it from green. Its link opens the report.
+- **A person moves red to gray, never to green.** The label and the policy file's exceptions give gray.
+- **The job's own result mirrors the colour:** it fails when `formyl` is red, and succeeds when it's green or gray.
+- **An eval that can't finish is red**, with the error: formyl refused or didn't answer, an error in
+  `.formyl/policy.yml`, an empty `api-key`.
+
+## Requiring formyl
+
+Require the status `formyl` in branch protection or a ruleset. Its source is GitHub Actions (the job's token posts it);
+"any source" works too. Don't require the job: it passes on gray and fails on red, as the status does, but only the
+status and the report say gray. When the base branch requires other checks and not `formyl`, the comment says so:
+`` `formyl` isn't a required check on `main`: require it in branch protection. ``
+
+- **Don't require `formyl / report`.** The check run is the report. GitHub drops a check run from branch protection
+  when a workflow runs again on the same commit (a closed and reopened pull request, say): a required `formyl / report`
+  then reads as expected, not passed, and blocks the merge until the next push. A commit status has no such tie, so
+  `formyl` stays counted.
+- **Don't name a job `formyl`.** GitHub names a job's check after the job, and a check named like the status must pass
+  too.
+
+A fork's pull request never gets the status or the report: GitHub gives its workflow a read-only token, which can't
+post them (see [Pull requests from forks](#pull-requests-from-forks)). Teams that take fork PRs shouldn't require
+`formyl`; if they do, a ruleset's bypass list lets maintainers merge a fork's PR after reading formyl's comment.
+
+### Merge queues
+
+If the repository has a merge queue, keep `merge_group:` in the eval workflow's `on:`. In the merge queue the Action
+doesn't run the eval: it posts the status `formyl` `success`, "Judged on the pull request", and the report gray. The
+pull request's own status decides who gets in: GitHub admits a pull request to the queue only once its required checks
+pass, so red keeps it out, and green or gray (an accepted red included) lets it in. Without `merge_group` in `on:`, a
+required `formyl` never arrives in the queue, and the queue waits for it.
+
+## Quality limits: `.formyl/policy.yml`
+
+A quality limit is the most you'll accept losing on a scorer or a metric: "this change costs at most 2 points of
+accuracy". The check is green only when the evidence shows the loss is smaller. A limit is proven when the 95%
+interval's worst end is inside it, over at least 10 cases. Anything else, an inconclusive result included, is
+**limit not proven**, and the check is red.
+
+Limits live in `.formyl/policy.yml`, at the repository's root. Only that file is read: a `.formyl/policy.yml` in a
+subdirectory isn't.
+
+```yaml
+version: 1
+mode: enforce # or warn: what fails is a warning, and the check is gray
+limits:
+  - scorer: accuracy # a scorer's name or ID
+    max_loss: 0.02 # in the score's own units: 2 points of a yes/no scorer
+  - metric: latency_ms # an output metric; one where lower is better takes max_increase
+    max_increase: 200
+exceptions:
+  - scorer: tone
+    allow: worse # not_proven, worse or missing: what it lets pass
+    reason: The tone judge is noisy until its new rubric ships.
+    expires: 2027-01-15 # at most 90 days after the day you add it
+```
+
+Each limited score gets a line in the comment:
+
+```
+accuracy: within your limit. At worst −1.4 points against a limit of −2 (estimate −0.4, 120 cases).
+```
+
+- **Which file applies.** The limits and the mode come from the pull request's base commit, so a pull request can't
+  loosen its own bar. The exceptions come from the pull request's own file, reviewed in its diff as a lint suppression
+  is. A pull request that changes the limits or the mode gets a note: `This changes .formyl/policy.yml's limits; they
+  apply after merge.` On a push, the checkout's file gives all three.
+- **Exceptions** each name one scorer or metric, what they let pass, a reason, and an expiry at most 90 days ahead. An
+  exception is in force through the end of its `expires` day, UTC. An expired one fails the check, naming its line. One
+  that let nothing pass gets a warning, so dead entries get cleaned up. A result passed by an exception is gray, not
+  green.
+- **The inputs never relax a limit.** A limited scorer is judged whether `scorers` names it or not, and
+  `allow-uncompared` doesn't pass an unproven limit.
+- **An error in the file** (an unknown key, a bad value, a limit on a scorer neither run has) fails the check, naming
+  the line. Nothing is skipped.
+- **Without the file,** nothing changes but the check itself, and no baseline is gray.
+
+`.formyl/` also holds `formyl eval`'s score journal, in `.formyl/runs/`. Ignore `.formyl/runs/` in git, not
+`.formyl/`, or git won't see the policy file.
+
+The file's keys, and the part of YAML it reads: [Evaluations](https://formyl.ai/docs/evaluations.md).
+
+## Accepting a result: the `formyl: accept` label
+
+Adding the label `formyl: accept` to a pull request turns red gray: the status `formyl` becomes `success`, `Gray:
+Accepted by @login, not proven`, and the report neutral. A red comment ends with how: `To accept this anyway, add the
+label formyl: accept.` The Action makes the label the first time a result can be accepted; when its token may not, the
+comment says to create it.
+
+- **It runs nothing.** The label's run (`eval-label.yml`) decides again on the same baseline and candidate runs the
+  eval used, and updates the status, the report and the comment. The agent and the judges don't run again.
+- **It stays in force.** While the label is on, each later commit is evaluated as usual, and a red result is accepted
+  the same way.
+- **Removing it** turns the head commit's status red again (`failure`).
+- **It's on the record.** The acceptance is recorded on the run: who added the label, when, the pull request and its
+  head commit, and what failed. The run's page on formyl's console shows it as accepted, not proven.
+- **Who can accept:** anyone GitHub lets label the pull request (triage access or more).
+- **Any other label** changes nothing: its run leaves the status and the report as they were, and passes.
+
+What it can't do:
+
+- **It can't accept an error in the policy file,** nor a base commit's file formyl couldn't read. Fix the file, or the
+  permissions. Nor can it accept an eval that didn't finish: there's no result to accept.
+- **A label added with a workflow's `GITHUB_TOKEN` starts no workflow run** (GitHub's rule), so it takes effect only at
+  the next push. A bot that adds the label needs a personal access token or an app's token to add it with. That's the
+  bot's own token; the Action's `github-token` stays the default.
+- **A label on a commit not yet evaluated** fails its own run with `no evaluation of this commit yet`, and leaves the
+  status as it is. The eval of that commit reads the labels before it posts the status, so the label still counts.
+
+## Two datasets
+
+Give each dataset its own job, and each job its own `check-name`, so one doesn't overwrite the other's status:
+
+```yaml
+# .github/workflows/eval.yml
+jobs:
+  eval-refunds:
+    runs-on: ubuntu-latest
+    steps:
+      # … the same steps as above, then:
+      - uses: FormylAI/eval-action@v0
+        with:
+          project: support
+          dataset: refunds
+          command: node agent.ts
+          scorers: accuracy
+          check-name: formyl / refunds
+          api-key: ${{ secrets.FORMYL_API_KEY }}
+  eval-billing:
+    runs-on: ubuntu-latest
+    steps:
+      # … the same steps as above, then:
+      - uses: FormylAI/eval-action@v0
+        with:
+          project: support
+          dataset: billing
+          command: node agent.ts
+          scorers: accuracy
+          check-name: formyl / billing
+          api-key: ${{ secrets.FORMYL_API_KEY }}
+```
+
+Each also needs its own job in `eval-label.yml`, with the same inputs:
+
+```yaml
+# .github/workflows/eval-label.yml
+jobs:
+  label-refunds:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: FormylAI/eval-action@v0
+        with:
+          project: support
+          dataset: refunds
+          command: node agent.ts
+          scorers: accuracy
+          check-name: formyl / refunds
+          api-key: ${{ secrets.FORMYL_API_KEY }}
+  label-billing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: FormylAI/eval-action@v0
+        with:
+          project: support
+          dataset: billing
+          command: node agent.ts
+          scorers: accuracy
+          check-name: formyl / billing
+          api-key: ${{ secrets.FORMYL_API_KEY }}
+```
+
+Each `check-name` gets its own status, report (`formyl / refunds / report`) and comment on the pull request. Require
+each status. The one `formyl: accept` label accepts every red result of the pull request: each label job updates its
+own.
 
 ## Inputs
 
@@ -63,17 +335,18 @@ decides the check.
 | `dataset` | (required) | The dataset by name or ID, `name@version` for a version (the newest otherwise). |
 | `command` | (required) | The command that runs your agent on one case (below). |
 | `api-key` | (required) | A formyl API key with the `read` and `write` scopes, from a secret. `FORMYL_API_KEY` in the step's `env` works too. |
-| `scorers` | none | The run's scorers, by name or ID, one a line or separated by commas: your own, formyl's checks, or judges (below). A `worse` verdict for one fails the check. |
+| `scorers` | none | The run's scorers, by name or ID, one a line or separated by commas: your own, formyl's checks, or judges (below). A `worse` verdict for one fails the check. A scorer limited in `.formyl/policy.yml` is judged whether it's named here or not. |
 | `trials` | `1` | How many times each case is run. |
 | `baseline` | `main` | `main` or `rerun` (below). |
-| `require-baseline` | `false` | Fail when there is no baseline to compare with. |
-| `allow-uncompared` | `false` | Pass, with a note, a named scorer the gate can't judge (below). |
+| `require-baseline` | `false` | Fail when there is no baseline to compare with (without it, the check is gray). |
+| `allow-uncompared` | `false` | Pass, with a note, a named scorer the gate can't judge (below). Never a limited one. |
 | `base-setup` | none | With `baseline: rerun`, a command run once in the base commit's tree before its run (`npm ci`, say). |
 | `concurrency` | `4` | Commands run at once. |
 | `timeout` | `300s` | A command running longer is stopped; its output is an error. |
 | `scores-timeout` | `10m` | How long to wait for formyl's own check and judge scores of a run before comparing. |
-| `github-token` | `${{ github.token }}` | The token the comment is written with. |
+| `github-token` | `${{ github.token }}` | The token the comment, the status and the report are written with, the labels and the base's `.formyl/policy.yml` read with, and the label made with (see Permissions). |
 | `github-api-url` | `${{ github.api_url }}` | GitHub's REST API. |
+| `check-name` | `formyl` | The name of the status the Action posts on the pull request's head commit, the one to require; its report is the check `<check-name> / report`. At most 91 characters. Give each job that runs the Action its own (see Two datasets). |
 
 The step's `env` may also set `FORMYL_API_URL` (default `https://api.formyl.ai`) and `FORMYL_CONSOLE_URL` (where run
 links point, default `https://console.formyl.ai`). The links in the comment and `run-url` carry `?w=<workspace>` (the
@@ -113,7 +386,7 @@ A pairwise scorer (value type `preference`) judges two finished runs side by sid
 | --- | --- |
 | `run-id` | The run's ID. |
 | `run-url` | The run's page on formyl's console. |
-| `gate-failed` | `true` when the gate failed the check, else `false`. |
+| `gate-failed` | `true` when the check is red for what formyl found or for the policy file, else `false` (also `false` when the only failure is values that couldn't be sent). |
 | `comparison-json` | The comparison as formyl's API answers it, as JSON; empty with no baseline. |
 
 ## The command
@@ -157,8 +430,10 @@ The run is named `pr-<number>` on a pull request, and `<branch>@<commit>` otherw
   base commit can be fetched. The base run is recorded at its commit with no branch, so it never becomes a `main`
   baseline. Off a pull request there is no base to run: no baseline.
 
-No baseline (none on the branch yet, or `rerun` off a pull request) passes, and says so; `require-baseline` makes it
-fail.
+No baseline (none on the branch yet, or `rerun` off a pull request) is gray: the pull request can merge, and the
+comment says nothing was compared. With limits set, it says `Limits not tested: there's no baseline of this dataset
+version yet.` `require-baseline` makes it red. That covers the first pull request after setup, and the one that
+changes the dataset's version; once it merges, the base branch's run is the new baseline.
 
 The baseline is found by branch and dataset version only, never by scorers: a pull request can't switch the gate off
 by naming a scorer the baseline lacks; that scorer is "not compared", and the check fails closed. So to add a scorer to
@@ -169,7 +444,7 @@ by naming a scorer the baseline lacks; that scorer is "not compared", and the ch
 2. after the scorer's definition changes on the base branch, run the Action there once (`workflow_dispatch`), so open
    pull requests have a baseline that has it.
 
-## When the check fails
+## When the check is red
 
 The gate is `formyl eval`'s:
 
@@ -182,22 +457,53 @@ The gate is `formyl eval`'s:
 - **never fails** on `within noise` or `better`; a scorer you didn't name that is `worse` is a note, and so is a worse
   metric of your outputs. A label scorer is compared by its counts.
 
+With `.formyl/policy.yml`, a limited scorer counts as named, and a limit not proven is red too (see Quality limits).
+
 A verdict is `better` or `worse` when the 95% paired-bootstrap interval excludes zero and the sign test agrees at 5%,
 `within noise` otherwise, and `too few` below 10 matched cases. The comment gives each scorer's and metric's verdict as
 a word, its change, interval and counts, the cases that changed most for the scorers that matter, and links to both
 runs' pages and to the comparison's.
 
-The check also fails when the eval itself can't finish (formyl refused or didn't answer, an unknown dataset or scorer,
-values your command wrote that couldn't be sent): the comment and an error annotation say why, with the run's link.
+**What the comment says first.** Its title gives the colour, PASSED (green), PASSED, NOT PROVEN (gray) or FAILED
+(red), then the outcome; or ERROR: the eval did not finish (red), or SKIPPED (a fork's pull request: in the job
+summary, nothing compared). Its first line says it in words: whether formyl compared the run with a baseline, what it
+found, and why the check passed or failed.
+
+- **Regression**: a scorer named in `scorers`, or `agent_error_rate`, is worse, by more than noise. The check fails.
+- **Not judged**: compared, but a named scorer couldn't be judged (above). The check fails closed, unless
+  `allow-uncompared`.
+- **Limit not proven**: compared, but a limit's worst end is outside it, or there were too few cases to prove it. The
+  check fails.
+- **Limits proven**: compared, and every limit is proven. Passes.
+- **Low coverage**: compared, but too few cases to tell: fewer than 10 matched cases (passes), or 10 or more matched
+  and fewer than 10 usable pairs, the rest missing or errored (fails closed, unless `allow-uncompared`).
+- **Inconclusive**: compared, but a named scorer is within noise (or is a label scorer, with no verdict). Passes.
+- **Improved**: compared, and every named scorer is better. Passes.
+- **No baseline**: nothing to compare against, so nothing was compared. Gray, unless `require-baseline`.
+- **Skipped**: the eval didn't run, so nothing was compared (a pull request from a fork, below).
+
+A pass that couldn't tell (inconclusive, low coverage, no baseline, skipped) is no proof of no change, and says so.
+Under it, **Evidence** lists each named scorer and `agent_error_rate`: its verdict, the matched cases and the usable
+pairs (matched cases with a usable score in both runs), and its missing or errored scores; then, when there are any,
+the cases in one run only, the agent's failed trials and an unfinished run. With no scorer named, `agent_error_rate` is
+what the check judges.
+
+The check is also red when the eval itself can't finish (formyl refused or didn't answer, an unknown dataset or
+scorer, values your command wrote that couldn't be sent), and for an error in `.formyl/policy.yml`: the comment and an
+error annotation say why, with the run's link. A red comment the label can accept ends with how to accept it.
 
 ## Pull requests from forks
 
 GitHub gives no secrets to a workflow run by a pull request from a fork, so `api-key` is empty there. The Action then
-**passes with a notice**, "no FORMYL api key: pull requests from forks can't read secrets; the eval did not run", also
-in the job summary. Run the eval for such a pull request yourself once you have read its code (push its branch to your
-repository, say).
+**passes with a notice**, "no FORMYL api key: pull requests from forks can't read secrets; the eval did not run", and
+its job summary says **Skipped**: nothing was compared. Run the eval for such a pull request yourself once you have
+read its code (push its branch to your repository, say).
 
-An empty `api-key` on any other event fails the check: the secret is missing or misnamed. (Dependabot's pull requests
+A fork's pull request never gets the `formyl` status or its report, with or without a key: GitHub gives its workflow
+a read-only token, which can't post them. Label events on it do nothing. Teams that take fork PRs shouldn't require
+`formyl`; if they do, a ruleset's bypass list lets maintainers merge a fork's PR after reading formyl's comment.
+
+An empty `api-key` on any other event makes `formyl` red: the secret is missing or misnamed. (Dependabot's pull requests
 read Dependabot's secrets: add the key there too.)
 
 **`pull_request_target` is not supported for running a pull request's code.** It runs with your repository's secrets
@@ -206,13 +512,16 @@ request. Use `pull_request`. The Action warns when it sees `pull_request_target`
 
 ## The comment
 
-One comment a project and dataset, found by a hidden first line `<!-- formyl-eval:<project>/<dataset> -->` **and its
-author** (the user of a personal token, from `GET /user`; `github-actions[bot]` for the job's token), and edited in
-place on each push: a comment by anyone else is never taken, whatever it starts with. It names the commit judged (the
-pull request's head). Off a pull request (a push, `workflow_dispatch`) there is no comment: the job summary has the
-same text, and the gate applies as on a pull request. Names your team wrote (scorers, runs, cases, outcomes) are
-escaped, so they show as written, and can't mention anyone or link an issue. GitHub refuses comments over 65,536 characters: the case tables are left out first,
-then the rows that can't fail the check, and the comment says so; the run's page has everything.
+One comment a project, dataset and check name, found by a hidden first line `<!-- formyl-eval:<project>/<dataset> -->`
+(with `?check=<name>` added for a `check-name` other than `formyl`) **and its author** (`github-actions[bot]`, the
+workflow's own token), and edited in place on each push: a comment by anyone else is never taken, whatever it starts
+with. It names the commit judged (the pull request's head). Its hidden second line records the baseline and candidate
+runs that commit's result used, signed with the API key, for the label to decide again on: an edited line is refused. Off
+a pull request (a push, `workflow_dispatch`) there is no comment: the job summary has the same text, and the gate
+applies as on a pull request. Names your team wrote (scorers, runs, cases, outcomes) are escaped, so they show as
+written, and can't mention anyone or link an issue. GitHub refuses comments over 65,536 characters: the case tables are
+left out first, then the rows that can't fail the check, and the comment says so; the run's page has everything. The
+report's summary is the same text, within GitHub's limit for a check's summary.
 
 ## Licence
 
