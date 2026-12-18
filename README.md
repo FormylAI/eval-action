@@ -211,8 +211,22 @@ Each limited score gets a line in the comment:
 
 ```
 accuracy: within your limit. At worst −1.4 points against a limit of −2 (estimate −0.4, 120 cases).
+accuracy: limit not proven. At worst −4.0 points against a limit of −2 (estimate −0.4, 18 cases). About 180 to 260 cases (rough) would likely prove this, about $40 to $55 for both runs.
 ```
 
+- **How many cases would prove it.** When a limit isn't proven but the estimate itself is inside it, the line says how
+  many cases would likely prove it, and what that run would cost. When the dataset already has enough cases at the
+  run's trials a case, it doesn't advise running the same experiment again: `The dataset already has enough cases;
+  this run's difference is what keeps the limit unproven.` When the dataset's cases would do at more trials a case,
+  it's the candidate run again over the same cases (`The dataset's 420 cases would likely prove this at 4 trials a
+  case, about $18.5 to $23.5 for the candidate run.`), and main's baseline is reused. When the candidate alone
+  wouldn't do, formyl asks for both runs: if the dataset's cases would do with both run again at more trials, the
+  line names them and the trials a case, `for both runs`. When no number of trials up to 10 would do, cases must
+  be added: a new dataset version, which main's baseline isn't on, so it's both runs (`About 180 to 260 cases would
+  likely prove this, about $40 to $55 for both runs.`). formyl asks api
+  with this comparison as the pilot, the policy file's limit, no change assumed and 80% power. It's advice: it never
+  changes the check. When api can't estimate it within 10 seconds a call, the line ends `More cases would narrow
+  this.` See [Evaluations](https://formyl.ai/docs/evaluations.md) for every form of the line.
 - **Which file applies.** The limits and the mode come from the pull request's base commit, so a pull request can't
   loosen its own bar. The exceptions come from the pull request's own file, reviewed in its diff as a lint suppression
   is. A pull request that changes the limits or the mode gets a note: `This changes .formyl/policy.yml's limits; they
@@ -410,6 +424,11 @@ than as the `api-key` input, your command gets it too.
 
 The run is named `pr-<number>` on a pull request, and `<branch>@<commit>` otherwise, as the CLI names it.
 
+The Action records the run's environment, as `formyl eval` does: the OS, CPUs, runtime, concurrency, trials and a hash
+of the host name with the workspace (the host name is never sent). A `FORMYL_ENV_<NAME>` variable in the step's `env`
+adds a setting of your own: `env: FORMYL_ENV_GPU: mi350x` records `gpu: mi350x` with the run, to be compared with
+another run's.
+
 ## The baseline
 
 - **`baseline: main`** (the default): on a pull request, the newest finished run of the same dataset version on
@@ -460,7 +479,9 @@ The gate is `formyl eval`'s:
 With `.formyl/policy.yml`, a limited scorer counts as named, and a limit not proven is red too (see Quality limits).
 
 A verdict is `better` or `worse` when the 95% paired-bootstrap interval excludes zero and the sign test agrees at 5%,
-`within noise` otherwise, and `too few` below 10 matched cases. The comment gives each scorer's and metric's verdict as
+`within noise` otherwise, and `too few` below 10 matched cases. `Within noise` names the check that held it back, in
+parentheses: `(interval)` when the interval includes zero, `(sign test)` when the sign test doesn't agree, or
+`(both checks)`; its note gives the trials a case too. The comment gives each scorer's and metric's verdict as
 a word, its change, interval and counts, the cases that changed most for the scorers that matter, and links to both
 runs' pages and to the comparison's.
 

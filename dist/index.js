@@ -7,17 +7,140 @@ import { access, mkdtemp, rm as rm2 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join as join3, resolve as resolve2 } from "node:path";
 
-// ../../packages/eval-core/src/decide.ts
-import { createHash } from "node:crypto";
+// ../../packages/stats/src/rng.ts
+var TWO_32 = 4294967296;
+var TWO_NEG_32 = 1 / TWO_32;
+var MAX_INDEX_RANGE = 2 ** 21;
+
+// ../../packages/stats/src/direction.ts
+var WORDS = {
+  /** A word that makes a metric higher-is-better. */
+  higher: ["accuracy", "score", "pass", "success", "throughput", "rate", "rps", "qps"],
+  /** A word that makes a metric lower-is-better: a cost, a time, or tokens spent. */
+  lower: ["cost", "duration", "latency", "ms", "ttft", "tokens", "token"],
+  /**
+   * With `per` (or `/`) the name is a rate, higher-is-better (`tokens_per_second`), unless one of these comes before
+   * `per` (`cost_per_token`: lower).
+   */
+  lowerBeforePer: ["cost", "duration", "latency", "ms", "ttft"],
+  /** A word that never makes a guess, and blocks one: `error_rate`, `timeout_ms` and `prefetch_wasted` have none. */
+  unclear: [
+    "error",
+    "errors",
+    "fail",
+    "fails",
+    "failed",
+    "failure",
+    "failures",
+    "wasted",
+    "miss",
+    "missed",
+    "misses",
+    "drop",
+    "dropped",
+    "drops",
+    "loss",
+    "reject",
+    "rejected",
+    "rejects",
+    "timeout",
+    "timeouts",
+    "retry",
+    "retries"
+  ]
+};
+var HIGHER = new Set(WORDS.higher);
+var LOWER = new Set(WORDS.lower);
+var LOWER_BEFORE_PER = new Set(WORDS.lowerBeforePer);
+var UNCLEAR = new Set(WORDS.unclear);
 
 // ../../packages/stats/src/rule.ts
 var MIN_CASES = 10;
 var SIGNIFICANCE = 0.05;
 
-// ../../packages/stats/src/rng.ts
-var TWO_32 = 4294967296;
-var TWO_NEG_32 = 1 / TWO_32;
-var MAX_INDEX_RANGE = 2 ** 21;
+// ../../packages/stats/src/size.ts
+var GATE_LEVEL = 0.95;
+var DOMINANT_SHARE = 1 / 3;
+var CENTRAL_NUM = [
+  3.3871328727963665,
+  133.14166789178438,
+  1971.5909503065513,
+  13731.69376550946,
+  45921.95393154987,
+  67265.7709270087,
+  33430.57558358813,
+  2509.0809287301227
+];
+var CENTRAL_DEN = [
+  1,
+  42.31333070160091,
+  687.1870074920579,
+  5394.196021424751,
+  21213.794301586597,
+  39307.89580009271,
+  28729.085735721943,
+  5226.495278852546
+];
+var NEAR_NUM = [
+  1.4234371107496835,
+  4.630337846156546,
+  5.769497221460691,
+  3.6478483247632045,
+  1.2704582524523684,
+  0.2417807251774506,
+  0.022723844989269184,
+  7745450142783414e-19
+];
+var NEAR_DEN = [
+  1,
+  2.053191626637759,
+  1.6763848301838038,
+  0.6897673349851,
+  0.14810397642748008,
+  0.015198666563616457,
+  5475938084995345e-19,
+  10507500716444169e-25
+];
+var FAR_NUM = [
+  6.657904643501103,
+  5.463784911164114,
+  1.7848265399172913,
+  0.29656057182850487,
+  0.026532189526576124,
+  0.0012426609473880784,
+  27115555687434876e-21,
+  20103343992922881e-23
+];
+var FAR_DEN = [
+  1,
+  0.599832206555888,
+  0.1369298809227358,
+  0.014875361290850615,
+  7868691311456133e-19,
+  18463183175100548e-21,
+  1421511758316446e-22,
+  20442631033899397e-31
+];
+function poly(c, x) {
+  let y = 0;
+  for (let i = c.length - 1; i >= 0; i--) y = y * x + c[i];
+  return y;
+}
+function normalQuantile(p) {
+  if (!(p > 0 && p < 1)) throw new RangeError(`p must be between 0 and 1, got ${p}`);
+  const q = p - 0.5;
+  if (Math.abs(q) <= 0.425) {
+    const r2 = 0.180625 - q * q;
+    return q * poly(CENTRAL_NUM, r2) / poly(CENTRAL_DEN, r2);
+  }
+  const r = Math.sqrt(-Math.log(q < 0 ? p : 1 - p));
+  const x = r <= 5 ? poly(NEAR_NUM, r - 1.6) / poly(NEAR_DEN, r - 1.6) : poly(FAR_NUM, r - 5) / poly(FAR_DEN, r - 5);
+  return q < 0 ? -x : x;
+}
+var Z_GATE = normalQuantile(1 - (1 - GATE_LEVEL) / 2);
+
+// ../../packages/eval-core/src/decide.ts
+import { createHash as createHash2 } from "node:crypto";
 
 // ../../node_modules/.pnpm/openapi-fetch@0.17.0/node_modules/openapi-fetch/dist/index.mjs
 var PATH_PARAM_RE = /\{[^{}]+\}/g;
@@ -774,8 +897,12 @@ async function* paged(page, items) {
 
 // ../../packages/eval-core/src/engine.ts
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rm } from "node:fs/promises";
+import { mkdir, open, readFile as readFile2, rm } from "node:fs/promises";
+import * as os from "node:os";
 import { dirname, join } from "node:path";
+
+// ../../packages/eval-core/src/environment.ts
+import { createHash } from "node:crypto";
 
 // ../../packages/eval-core/src/values.ts
 var OUTPUT_LIMIT_BYTES = 262144;
@@ -894,6 +1021,144 @@ function checkScores(value, scorers) {
   }
   return { scores, problems };
 }
+var METADATA_LIMIT_BYTES = 65536;
+function checkRunMetadata(value, what) {
+  if (!isObject(value)) throw new UsageError(`${what} must be an object`);
+  let nonFinite = false;
+  let text;
+  try {
+    text = JSON.stringify(value, (_key, v) => {
+      if (typeof v === "number" && !Number.isFinite(v)) nonFinite = true;
+      return v;
+    });
+  } catch (e) {
+    throw new UsageError(`${what} can't be sent as JSON (${String(e.message).split("\n")[0]})`);
+  }
+  if (nonFinite) throw new UsageError(`${what} holds a number that isn't finite, which JSON can't hold`);
+  const sent = JSON.parse(text);
+  const bad = unstorable(sent);
+  if (bad) throw new UsageError(`${what} holds ${bad}, which formyl can't store`);
+  const bytes = Buffer.byteLength(text);
+  if (bytes > METADATA_LIMIT_BYTES)
+    throw new UsageError(`${what} is ${bytes} bytes, over api's ${METADATA_LIMIT_BYTES / 1024} KiB`);
+  return sent;
+}
+
+// ../../packages/eval-core/src/environment.ts
+var FORMYL_ENVIRONMENT_KEY = "formyl.environment";
+var FORMYL_KEYS = [
+  "client",
+  "clientVersion",
+  "os",
+  "arch",
+  "cpus",
+  "runtime",
+  "runtimeVersion",
+  "concurrency",
+  "trials",
+  "uncommitted",
+  "machine"
+];
+var NAME_RULE = /^[a-z][a-z0-9_.-]{0,63}$/;
+var MAX_KEYS = 50;
+var VALUE_LIMIT_CHARS = 200;
+var ENV_PREFIX = "FORMYL_ENV_";
+var CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+var isObject2 = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+function nameProblem(name) {
+  if (FORMYL_KEYS.includes(name)) return `is one of formyl's own keys; name it something else, such as \`${name}_name\``;
+  if (!NAME_RULE.test(name)) return "must match ^[a-z][a-z0-9_.-]{0,63}$ (lowercase, at most 64 characters)";
+  return null;
+}
+function stringProblem(v) {
+  if (CONTROL.test(v)) return "holds a control character";
+  const problem = textProblem(v);
+  return problem ? `holds ${problem}, which formyl can't store` : null;
+}
+function checkTeamEnvironment(value, what, variablesIncluded = false) {
+  if (!isObject2(value)) throw new UsageError(`${what} must be an object`);
+  const entries = Object.entries(value);
+  if (entries.length > MAX_KEYS)
+    throw new UsageError(
+      `${what} holds ${entries.length} keys${variablesIncluded ? " (FORMYL_ENV_* variables included)" : ""}, at most ${MAX_KEYS}`
+    );
+  const team = {};
+  for (const [key, v] of entries) {
+    const bad = nameProblem(key);
+    if (bad) throw new UsageError(`${what} key \`${key}\` ${bad}`);
+    const mustBe = `${what} value for \`${key}\` must be a string of 1 to ${VALUE_LIMIT_CHARS} characters or a finite number`;
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) throw new UsageError(mustBe);
+    } else if (typeof v === "string") {
+      if (v === "" || [...v].length > VALUE_LIMIT_CHARS) throw new UsageError(mustBe);
+      const problem = stringProblem(v);
+      if (problem) throw new UsageError(`${what} value for \`${key}\` ${problem}`);
+    } else throw new UsageError(mustBe);
+    team[key] = v;
+  }
+  return team;
+}
+function teamEnvironmentFromEnv(env) {
+  const team = {};
+  for (const [variable, v] of Object.entries(env)) {
+    if (!variable.startsWith(ENV_PREFIX) || v === void 0 || v === "") continue;
+    const key = variable.slice(ENV_PREFIX.length).toLowerCase();
+    const bad = nameProblem(key);
+    if (bad) throw new UsageError(`${variable}: key \`${key}\` ${bad}`);
+    if ([...v].length > VALUE_LIMIT_CHARS)
+      throw new UsageError(`${variable}: value must be at most ${VALUE_LIMIT_CHARS} characters`);
+    const problem = stringProblem(v);
+    if (problem) throw new UsageError(`${variable}: value ${problem}`);
+    team[key] = v;
+  }
+  return team;
+}
+function hostHash(hostname2) {
+  return createHash("sha256").update(hostname2).digest("hex");
+}
+function withEnvironment(metadata, record) {
+  if (metadata && Object.hasOwn(metadata, FORMYL_ENVIRONMENT_KEY))
+    throw new UsageError(`metadata key \`${FORMYL_ENVIRONMENT_KEY}\` is formyl's own`);
+  return checkRunMetadata({ ...metadata, [FORMYL_ENVIRONMENT_KEY]: record }, "metadata");
+}
+
+// ../../packages/eval-core/src/git.ts
+import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+function git(cwd, args, env) {
+  return new Promise((done) => {
+    execFile(
+      "git",
+      args,
+      { cwd, timeout: 5e3, ...env ? { env: { ...process.env, ...env } } : {} },
+      (error, stdout) => done(error ? null : stdout.trim())
+    );
+  });
+}
+async function gitInfo(cwd, env) {
+  const commit = await git(cwd, ["rev-parse", "HEAD"]) || null;
+  const branch = await git(cwd, ["symbolic-ref", "--short", "-q", "HEAD"]) || env.GITHUB_HEAD_REF || (env.GITHUB_REF_TYPE === "branch" ? env.GITHUB_REF_NAME : void 0) || null;
+  return { commit, branch };
+}
+async function gitUncommitted(cwd) {
+  const status = await git(cwd, ["status", "--porcelain", "--untracked-files=no"], { GIT_OPTIONAL_LOCKS: "0" });
+  if (status === null) return null;
+  return status !== "";
+}
+async function defaultBranch(cwd, env, flag) {
+  if (flag) return { branch: flag, from: "--baseline-branch" };
+  const remote = await git(cwd, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]);
+  if (remote?.startsWith("origin/")) return { branch: remote.slice("origin/".length), from: "origin/HEAD" };
+  if (env.GITHUB_EVENT_PATH) {
+    try {
+      const event = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, "utf8"));
+      const branch = event.repository?.default_branch;
+      if (typeof branch === "string" && branch) return { branch, from: "the GitHub event's repository.default_branch" };
+    } catch {
+    }
+  }
+  return { branch: "main", from: "the default, main" };
+}
 
 // ../../packages/eval-core/src/engine.ts
 var DEFAULT_BATCH = { outputs: 50, bytes: 4 * 1024 * 1024, ms: 2e3 };
@@ -959,7 +1224,7 @@ var archivedScorerMessage = (project, name, id) => `project ${project}'s scorer 
 async function resolveScorers(api, project, wanted) {
   const found = [];
   let all;
-  const listed = (name, archived) => collect(
+  const listed2 = (name, archived) => collect(
     paged(
       (c) => api.listScorers(project, name, c, archived),
       (a) => a.scorers
@@ -968,11 +1233,11 @@ async function resolveScorers(api, project, wanted) {
   for (const want of wanted) {
     let scorer;
     if (UUID.test(want)) {
-      all ??= await listed(void 0, true);
+      all ??= await listed2(void 0, true);
       scorer = all.find((s) => s.id.toLowerCase() === want.toLowerCase());
     } else {
-      scorer = (await listed(want, false)).filter((s) => !s.archivedAt).at(-1);
-      if (!scorer) scorer = (await listed(want, true)).at(-1);
+      scorer = (await listed2(want, false)).filter((s) => !s.archivedAt).at(-1);
+      if (!scorer) scorer = (await listed2(want, true)).at(-1);
     }
     if (!scorer)
       throw new UsageError(
@@ -1097,7 +1362,7 @@ async function missingScores(api, runId, scorers) {
 async function resendJournal(api, runId, path, completed, scorers) {
   let text;
   try {
-    text = await readFile(path, "utf8");
+    text = await readFile2(path, "utf8");
   } catch {
     return 0;
   }
@@ -1130,6 +1395,31 @@ var isNamed = (s, named2) => named2.includes(s.name) || named2.some((n) => n.toL
 function refusePairwise(scorers, named2) {
   const pairwise = scorers.filter((s) => s.valueType === "preference" && isNamed(s, named2));
   if (pairwise.length > 0) throw new UsageError(pairwiseScorerMessage(pairwise));
+}
+async function environmentRecord(input2, deps) {
+  const fromEnv = teamEnvironmentFromEnv(deps.env);
+  const team = checkTeamEnvironment(
+    { ...fromEnv, ...input2.environment },
+    "environment",
+    Object.keys(fromEnv).length > 0
+  );
+  const bun = process.versions.bun;
+  const cpus2 = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
+  const uncommitted = await gitUncommitted(deps.cwd);
+  const formyl = {
+    client: deps.client.name,
+    clientVersion: deps.client.version,
+    os: process.platform,
+    arch: process.arch,
+    ...cpus2 > 0 ? { cpus: cpus2 } : {},
+    runtime: bun ? "bun" : "node",
+    runtimeVersion: bun ?? process.versions.node,
+    concurrency: input2.concurrency,
+    trials: input2.trials ?? 1,
+    ...uncommitted === null ? {} : { uncommitted },
+    machine: hostHash((deps.hostname ?? os.hostname)())
+  };
+  return { v: 1, formyl, team };
 }
 async function runEvaluation(input2, deps) {
   const { api, log } = deps;
@@ -1178,6 +1468,7 @@ async function runEvaluation(input2, deps) {
     scorers = await resolveScorers(api, project, input2.scorers);
     refusePairwise(scorers, input2.scorers);
     deps.checkScorers?.(scorers);
+    const metadata = withEnvironment(input2.metadata, await environmentRecord(input2, deps));
     run = await api.createRun({
       project,
       dataset: dataset.id,
@@ -1185,7 +1476,7 @@ async function runEvaluation(input2, deps) {
       name: input2.name ?? defaultRunName(deps.git, /* @__PURE__ */ new Date()),
       trials: input2.trials ?? 1,
       scorers: scorers.map((s) => s.id),
-      ...input2.metadata ? { metadata: input2.metadata } : {},
+      metadata,
       ...input2.promptVersion ? { promptVersion: input2.promptVersion } : {},
       git: deps.git,
       source: deps.source
@@ -1328,34 +1619,6 @@ The run stays running with the outputs it has (${url}). To finish it: ${resume}`
       if (c.missing > 0) log(`${c.scorer.name}: ${c.missing} of the run's ${c.ok} ok outputs have no score`);
   }
   return { ...result, run: finished };
-}
-
-// ../../packages/eval-core/src/git.ts
-import { execFile } from "node:child_process";
-import { readFile as readFile2 } from "node:fs/promises";
-function git(cwd, args) {
-  return new Promise((done) => {
-    execFile("git", args, { cwd, timeout: 5e3 }, (error, stdout) => done(error ? null : stdout.trim() || null));
-  });
-}
-async function gitInfo(cwd, env) {
-  const commit = await git(cwd, ["rev-parse", "HEAD"]);
-  const branch = await git(cwd, ["symbolic-ref", "--short", "-q", "HEAD"]) || env.GITHUB_HEAD_REF || (env.GITHUB_REF_TYPE === "branch" ? env.GITHUB_REF_NAME : void 0) || null;
-  return { commit, branch };
-}
-async function defaultBranch(cwd, env, flag) {
-  if (flag) return { branch: flag, from: "--baseline-branch" };
-  const remote = await git(cwd, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]);
-  if (remote?.startsWith("origin/")) return { branch: remote.slice("origin/".length), from: "origin/HEAD" };
-  if (env.GITHUB_EVENT_PATH) {
-    try {
-      const event = JSON.parse(await readFile2(env.GITHUB_EVENT_PATH, "utf8"));
-      const branch = event.repository?.default_branch;
-      if (typeof branch === "string" && branch) return { branch, from: "the GitHub event's repository.default_branch" };
-    } catch {
-    }
-  }
-  return { branch: "main", from: "the default, main" };
 }
 
 // ../../packages/eval-core/src/policy.ts
@@ -1865,12 +2128,54 @@ function fmt(n) {
 }
 var interval = (v) => v.low === null ? "\u2013" : `[${signed(v.low)}, ${signed(v.high)}]`;
 var describeVerdict = (v) => `mean change ${signed(v.mean)}, 95% interval ${interval(v)} over ${v.n} cases, sign test p ${fmt(v.signTest.p)}`;
+function directionWords(m) {
+  const lower = m.direction === "lower_is_better";
+  if (m.directionSource === void 0) return lower ? " (lower is better)" : "";
+  const words = lower ? " (lower is better)" : " (higher is better)";
+  return m.directionSource === "name" ? `${words} (guessed)` : words;
+}
+var metricKind = (m) => m.informational === true ? "informational" : m.directionSource === "unset" ? "unset" : "judged";
+var shellWord = (word) => /^[A-Za-z0-9_./:@%+,-][A-Za-z0-9_./:@%+=,-]*$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
+function setMetricCommand(project) {
+  const p = project === void 0 ? "<project>" : shellWord(project);
+  return project?.startsWith("-") === true ? `formyl projects set-metric --direction higher|lower|informational -- ${p} <name>` : `formyl projects set-metric ${p} <name> --direction higher|lower|informational`;
+}
 function verdictWord(v) {
   if (!v) return "not compared";
   if (v.kind === "within_noise") return "within noise";
   if (v.kind === "too_few") return `too few (<${MIN_CASES})`;
   return v.kind;
 }
+function trialsOf(comparison, candidate) {
+  const c = candidate ?? comparison.candidates[0];
+  return { baseline: comparison.baseline.trials, candidate: c?.run.trials ?? comparison.baseline.trials };
+}
+function trialsText(t) {
+  const a = (n) => `${n} trial${n === 1 ? "" : "s"} a case`;
+  return t.baseline === t.candidate ? a(t.baseline) : `${a(t.baseline)} in the baseline, ${t.candidate} in this run`;
+}
+function noiseCheck(v) {
+  if (v?.kind !== "within_noise") return null;
+  const interval2 = v.noiseBecause?.includes("interval") === true;
+  const sign = v.noiseBecause?.includes("sign_test") === true;
+  return interval2 && sign ? "both checks" : interval2 ? "interval" : sign ? "sign test" : null;
+}
+function describeNoise(v, trials) {
+  const check = noiseCheck(v);
+  if (check === null) return describeVerdict(v);
+  const { positive, negative, zero, p } = v.signTest;
+  const tail = trials === void 0 ? "" : `, ${trialsText(trials)}`;
+  if (positive === 0 && negative === 0) return `no case changed; ${v.n} cases${tail}`;
+  const counts = `${positive} rose, ${negative} fell${zero > 0 ? `, ${zero} same` : ""}, p ${fmt(p)}`;
+  const range = `the 95% interval ${interval(v)}`;
+  const why = check === "interval" ? `${range} includes zero, though the sign test finds a shift (${counts})` : check === "sign test" ? `${range} excludes zero, but the sign test doesn't agree (${counts})` : `${range} includes zero, and the sign test finds no clear shift (${counts})`;
+  return `${why}; mean change ${signed(v.mean)} over ${v.n} cases${tail}`;
+}
+function verdictCell(v) {
+  const check = noiseCheck(v);
+  return check === null ? verdictWord(v) : `${verdictWord(v)} (${check})`;
+}
+var NOISE_FOOTNOTE = "Within noise names the check that held it back: the interval (it includes zero), the sign test (it doesn't agree), or both.";
 
 // ../../packages/eval-core/src/compare.ts
 async function findBranchBaseline(api, q) {
@@ -1988,6 +2293,68 @@ async function fetchComparison(api, q, log) {
     throw new ApiError(describeRefusal(what, 422, r.body), 422, r.body);
   }
 }
+var ESTIMATE_TIMEOUT_MS = 1e4;
+var ESTIMATE_BUDGET_MS = 3e4;
+async function askEstimate(api, query, timeoutMs, signal) {
+  const what = "estimating the cases a limit needs";
+  const timeout = new AbortController();
+  let timer;
+  let unlisten = () => {
+  };
+  const late = new Promise((resolve3, reject) => {
+    timer = setTimeout(() => {
+      timeout.abort();
+      resolve3(null);
+    }, timeoutMs);
+    if (!signal) return;
+    const stopped = () => reject(new Interrupted(`${what}: interrupted`));
+    if (signal.aborted) return stopped();
+    signal.addEventListener("abort", stopped, { once: true });
+    unlisten = () => signal.removeEventListener("abort", stopped);
+  });
+  const stop = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+  const asked = api.send(what, (s) => api.client.GET("/v1/comparisons/estimate", { params: { query }, ...s ? { signal: s } : {} }), {
+    retry: false,
+    signal: stop
+  }).then((r) => usableEstimate(r.body) ? r.body : null);
+  try {
+    return await Promise.race([asked, late]);
+  } catch (e) {
+    if (signal?.aborted) throw e instanceof Interrupted ? e : new Interrupted(`${what}: interrupted`);
+    return null;
+  } finally {
+    clearTimeout(timer);
+    unlisten();
+    asked.catch(() => {
+    });
+  }
+}
+async function fetchLimitEstimates(api, q) {
+  const timeoutMs = q.timeoutMs ?? ESTIMATE_TIMEOUT_MS;
+  const deadline = performance.now() + (q.budgetMs ?? ESTIMATE_BUDGET_MS);
+  const allowed = () => {
+    const left = deadline - performance.now();
+    return left > 0 ? Math.min(timeoutMs, left) : null;
+  };
+  const estimates = {};
+  for (const l of q.limits.filter(wantsEstimate)) {
+    const first = allowed();
+    if (first === null) break;
+    const target = "scorer" in l.target ? {
+      scorer: q.comparison.scorers.find((s) => s.presentIn === "both" && s.scorer.name === nameOfTarget(l))?.scorer.id ?? nameOfTarget(l)
+    } : { metric: l.target.metric };
+    const query = { baseline: q.baseline, candidate: q.candidate, ...target, limit: l.limit, effect: 0, power: 0.8 };
+    const alone = await askEstimate(api, { ...query, arms: "candidate" }, first, q.signal);
+    let estimate = alone;
+    if (alone && needsBothRuns(alone)) {
+      const second = allowed();
+      estimate = second === null ? null : await askEstimate(api, { ...query, arms: "both" }, second, q.signal);
+    }
+    if (estimate) estimates[limitKey(l.target)] = estimate;
+  }
+  return estimates;
+}
+var nameOfTarget = (l) => "scorer" in l.target ? l.target.scorer : l.target.metric;
 var isNamed2 = (s, named2) => named2.includes(s.scorer.name) || named2.some((n) => n.toLowerCase() === s.scorer.id.toLowerCase());
 function gate(c, named2, opts = {}) {
   const reasons = [];
@@ -2049,7 +2416,8 @@ function gate(c, named2, opts = {}) {
         );
       else
         notes.push(`${both.scorer.name}: too few cases to tell (${c.cases.matched} matched, fewer than ${MIN_CASES})`);
-    } else if (v.kind === "within_noise") notes.push(`${both.scorer.name} is within noise: ${describeVerdict(v)}`);
+    } else if (v.kind === "within_noise")
+      notes.push(`${both.scorer.name} is within noise: ${describeNoise(v, opts.trials)}`);
   }
   const errors = c.metrics.find((m) => m.builtIn && m.metric === "agent_error_rate");
   if (!errors?.verdict) uncompared("agent_error_rate", "agent_error_rate is not in the comparison", "no_error_rate");
@@ -2123,7 +2491,17 @@ async function compareWithBaseline(api, q, log) {
     today: q.today ?? todayUtc(),
     ...q.unsent ? { unsent: q.unsent } : {},
     ...q.allowUncompared ? { allowUncompared: true } : {},
-    ...q.allowUncomparedName ? { allowUncomparedName: q.allowUncomparedName } : {}
+    ...q.allowUncomparedName ? { allowUncomparedName: q.allowUncomparedName } : {},
+    project: q.project,
+    trials: trialsOf(fetched.comparison)
+  });
+  if (decision.limits.some(wantsEstimate)) log("estimating how many cases would prove each limit");
+  const estimates = await fetchLimitEstimates(api, {
+    baseline: info.id,
+    candidate: q.runId,
+    comparison: candidate,
+    limits: decision.limits,
+    ...signal ? { signal } : {}
   });
   return {
     found: true,
@@ -2135,7 +2513,8 @@ async function compareWithBaseline(api, q, log) {
     gate: decision.gate,
     decision,
     judged: judged2,
-    limited: limited.scorers
+    limited: limited.scorers,
+    estimates
   };
 }
 
@@ -2144,6 +2523,13 @@ var POLICY_CHANGED = `This changes ${POLICY_FILE}'s limits; they apply after mer
 var LIMITS_NOT_TESTED = "Limits not tested: there's no baseline of this dataset version yet. This pull request can merge; the check is gray, not green.";
 var matches = (s, name) => s.scorer.name === name || s.scorer.id.toLowerCase() === name.toLowerCase();
 var nameOf = (t) => "scorer" in t ? t.scorer : t.metric;
+var informational = (m) => m?.informational === true;
+var unsetDirection = (m) => !informational(m) && m?.directionSource === "unset";
+function setDirection(metric, project) {
+  const words = `${project === void 0 ? "<project>" : shellWord(project)} ${shellWord(metric)}`;
+  const dash = metric.startsWith("-") || project?.startsWith("-") === true;
+  return dash ? `direction not set: set it with formyl projects set-metric --direction higher|lower -- ${words}` : `direction not set: set it with formyl projects set-metric ${words} --direction higher|lower`;
+}
 var count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 function limitedNames(policy) {
   const scorers = [];
@@ -2153,8 +2539,8 @@ function limitedNames(policy) {
     else metrics.push(l.metric);
   return { scorers, metrics };
 }
-function judged(target, limit, direction, points, v) {
-  const base = { target, limit, direction, points };
+function judged(target, limit, direction, points, v, unset = false) {
+  const base = { target, limit, direction, points, unset };
   if (v === void 0) return { ...base, proven: false, why: "missing", bound: null, mean: null, n: 0 };
   if (v === null) return { ...base, proven: false, why: "no_verdict", bound: null, mean: null, n: 0 };
   const bound = direction === "higher_is_better" ? v.low : v.high;
@@ -2175,8 +2561,11 @@ function judgeLimits(c, limits) {
       return judged(target, limit, "higher_is_better", s?.valueType === "boolean", both ? both.verdict : void 0);
     }
     const m = c.metrics.find((x) => x.metric === l.metric);
-    const direction = m?.direction ?? ("maxIncrease" in l ? "lower_is_better" : "higher_is_better");
-    return judged({ metric: l.metric }, limit, direction, false, m?.presentIn === "both" ? m.verdict : void 0);
+    const byBound = "maxIncrease" in l ? "lower_is_better" : "higher_is_better";
+    const direction = m && !informational(m) && !unsetDirection(m) ? m.direction : byBound;
+    const unset = m?.presentIn === "both" && unsetDirection(m);
+    const v = m?.presentIn === "both" ? unset ? null : m.verdict : void 0;
+    return judged({ metric: l.metric }, limit, direction, false, v, unset);
   });
 }
 function digitsOf(x, points, digits) {
@@ -2195,23 +2584,123 @@ function boundText(bound, edge, points) {
     digits++;
   return withSign(bound, digitsOf(bound * scale, points, digits));
 }
-function renderLimit(l) {
+var limitKey = (t) => "scorer" in t ? `scorer:${t.scorer}` : `metric:${t.metric}`;
+function wantsEstimate(l) {
+  if (l.proven || l.why !== "outside" || l.bound === null || l.mean === null) return false;
+  return l.direction === "higher_is_better" ? l.mean > -l.limit : l.mean < l.limit;
+}
+function datasetTrials(e) {
+  const n = e.casesNeeded;
+  if (n.toAdd.high === 0) return e.assumed.trials;
+  const more = (e.repeats?.available ? e.repeats.options : []).filter((o) => o.trials > e.assumed.trials && o.cases.high <= n.datasetCases).sort((a, b) => a.trials - b.trials)[0];
+  return more ? more.trials : null;
+}
+var needsBothRuns = (e) => usableEstimate(e) && e.assumed.arms === "candidate" && datasetTrials(e) === null;
+var isNumber = (x) => typeof x === "number" && Number.isFinite(x);
+var isMapOf = (x) => typeof x === "object" && x !== null && !Array.isArray(x);
+var isRange = (x) => isMapOf(x) && isNumber(x.low) && isNumber(x.high);
+function usableEstimate(e) {
+  if (!isMapOf(e) || e.status !== "ok") return false;
+  const { pilot, assumed, casesNeeded: n, repeats, cost } = e;
+  if (!isMapOf(pilot) || typeof pilot.rough !== "boolean" || !Array.isArray(pilot.roughBecause)) return false;
+  if (!isMapOf(assumed) || assumed.arms !== "both" && assumed.arms !== "candidate") return false;
+  if (!isNumber(assumed.trials)) return false;
+  if (!isMapOf(n) || !isRange(n) || !isNumber(n.datasetCases) || !isRange(n.toAdd)) return false;
+  if (repeats !== null) {
+    if (!isMapOf(repeats) || typeof repeats.available !== "boolean" || !Array.isArray(repeats.options)) return false;
+    for (const o of repeats.options) if (!isMapOf(o) || !isNumber(o.trials) || !isRange(o.cases)) return false;
+  }
+  if (cost !== null) {
+    if (!isMapOf(cost)) return false;
+    if (cost.totalMicros !== null && !isRange(cost.totalMicros)) return false;
+    const per = cost.perOutput;
+    if (per !== null && !(isMapOf(per) && isRange(per.judgeMicros) && (per.agentMicros === null || isRange(per.agentMicros))))
+      return false;
+    const left = cost.unpriced;
+    if (!isMapOf(left) || !isRange(left.judgeCalls) || !(left.agentRuns === null || isRange(left.agentRuns)))
+      return false;
+    if (!(cost.missingTraces === null || isRange(cost.missingTraces))) return false;
+  }
+  return true;
+}
+var countRange = (low, high) => low === high ? String(low) : `${low} to ${high}`;
+function money(low, high) {
+  const a = fmt(low / 1e6);
+  const b = fmt(high / 1e6);
+  return a === b ? `$${a}` : `$${a} to $${b}`;
+}
+function costClause(e, total) {
+  const per = e.cost?.perOutput ?? null;
+  if (total === null || per === null) return "";
+  const judgesOnly = per.agentMicros === null;
+  if (judgesOnly && total.high === 0) return "";
+  const runs = e.assumed.arms === "candidate" ? "for the candidate run" : "for both runs";
+  return `, about ${money(total.low, total.high)}${judgesOnly ? " in judge cost" : ""} ${runs}`;
+}
+var listed = (parts) => parts.length <= 1 ? parts[0] ?? "" : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`;
+function unpricedNote(e, scale) {
+  const cost = e.cost;
+  const judgesOnly = cost.perOutput?.agentMicros === null;
+  const about = (c, what) => {
+    if (c === null) return null;
+    const s = scale(c);
+    return s.high > 0 ? `about ${countRange(s.low, s.high)} ${what}` : null;
+  };
+  const left = [
+    about(judgesOnly ? null : cost.unpriced.agentRuns, "agent runs with an unpriced model call"),
+    about(cost.unpriced.judgeCalls, "unpriced judge calls"),
+    about(cost.missingTraces, "agent runs with no trace")
+  ].filter((x) => x !== null);
+  return left.length > 0 ? ` Not in the cost: ${listed(left)}.` : "";
+}
+var ONE_CASE_DOMINATES = "One case drives most of the variation, so plan for the high end.";
+var ENOUGH_CASES = "The dataset already has enough cases; this run's difference is what keeps the limit unproven.";
+function estimateEnding(e) {
+  const n = e.casesNeeded;
+  if (n.toAdd.high === 0) return ENOUGH_CASES;
+  const rough = e.pilot.rough ? " (rough)" : "";
+  const tail = e.pilot.roughBecause.includes("one_case_dominates") ? ` ${ONE_CASE_DOMINATES}` : "";
+  const trials = datasetTrials(e);
+  if (trials !== null) {
+    const per = e.cost?.perOutput ?? null;
+    const perLow = per ? (per.agentMicros?.low ?? 0) + per.judgeMicros.low : 0;
+    const perHigh = per ? (per.agentMicros?.high ?? 0) + per.judgeMicros.high : 0;
+    const total = per ? { low: n.datasetCases * trials * perLow, high: n.datasetCases * trials * perHigh } : null;
+    const cost2 = costClause(e, total);
+    const planned = n.high * e.assumed.trials;
+    const toRun = (c) => {
+      const one = planned === 0 ? 0 : Math.round(c.high * n.datasetCases * trials / planned);
+      return { low: one, high: one };
+    };
+    return `The dataset's ${n.datasetCases} cases would likely prove this at ${count(trials, "trial")} a case${rough}${cost2}.${cost2 ? unpricedNote(e, toRun) : ""}${tail}`;
+  }
+  if (e.assumed.arms === "candidate") return null;
+  const cost = costClause(e, e.cost?.totalMicros ?? null);
+  const left = cost ? unpricedNote(e, (c) => c) : "";
+  return `About ${countRange(n.low, n.high)} cases${rough} would likely prove this${cost}.${left}${tail}`;
+}
+function renderLimit(l, project, estimate) {
   const name = nameOf(l.target);
   if (l.why === "missing") return `${name}: limit not proven, not in both runs.`;
+  if (l.unset) return `${name}: limit not proven, ${setDirection(name, project)}`;
   if (l.why === "too_few") return `${name}: limit not proven, too few cases (${l.n} of the ${MIN_CASES} needed).`;
   if (l.why === "no_verdict" || l.bound === null) return `${name}: limit not proven, no verdict to judge it by.`;
   const higher = l.direction === "higher_is_better";
   const edge = higher ? -l.limit : l.limit;
   const scale = l.points ? 100 : 1;
   const limitText = withSign(edge, fmt(l.limit * scale));
-  const estimate = l.mean === null ? "\u2013" : withSign(l.mean, digitsOf(l.mean * scale, l.points, l.points ? 1 : 3));
-  const at2 = `At worst ${boundText(l.bound, edge, l.points)}${l.points ? " points" : ""} against a limit of ${limitText} (estimate ${estimate}, ${count(l.n, "case")}).`;
+  const estimateText = l.mean === null ? "\u2013" : withSign(l.mean, digitsOf(l.mean * scale, l.points, l.points ? 1 : 3));
+  const at2 = `At worst ${boundText(l.bound, edge, l.points)}${l.points ? " points" : ""} against a limit of ${limitText} (estimate ${estimateText}, ${count(l.n, "case")}).`;
   if (l.proven) return `${name}: within your limit. ${at2}`;
-  const inside = l.mean !== null && (higher ? l.mean > edge : l.mean < edge);
-  return `${name}: limit not proven. ${at2} ${inside ? "More cases would narrow this." : "The estimate itself is on or outside the limit."}`;
+  if (!wantsEstimate(l)) return `${name}: limit not proven. ${at2} The estimate itself is on or outside the limit.`;
+  const ending = usableEstimate(estimate) && estimateEnding(estimate) || "More cases would narrow this.";
+  return `${name}: limit not proven. ${at2} ${ending}`;
 }
-function renderLimits(limits) {
-  return limits.map(renderLimit);
+function renderLimits(limits, { project, estimates = {} } = {}) {
+  return limits.map((l) => {
+    const key = limitKey(l.target);
+    return renderLimit(l, project, Object.hasOwn(estimates, key) ? estimates[key] : void 0);
+  });
 }
 function policyProblem(c, policy, today) {
   if (c) {
@@ -2238,6 +2727,8 @@ function policyProblem(c, policy, today) {
       limitedScorer.push(void 0);
       const m = c.metrics.find((x) => x.metric === l.metric);
       if (!m && l.metric !== "agent_error_rate") return at2("metric", `neither run has a metric "${l.metric}"`);
+      if (informational(m)) return at2("metric", `${l.metric} is informational in this project: it can\u2019t have a limit`);
+      if (unsetDirection(m)) continue;
       const direction = m?.direction ?? "lower_is_better";
       if (direction === "lower_is_better" && "maxLoss" in l)
         return at2("max_loss", `${l.metric} is lower is better, so it takes max_increase, the most it may rise`);
@@ -2302,7 +2793,8 @@ function decide(c, q) {
   const allow = q.allowUncompared ?? false;
   const gateOpts = {
     ...q.missing ? { missing: q.missing } : {},
-    ...q.allowUncomparedName ? { allowUncomparedName: q.allowUncomparedName } : {}
+    ...q.allowUncomparedName ? { allowUncomparedName: q.allowUncomparedName } : {},
+    ...q.trials ? { trials: q.trials } : {}
   };
   const changed = q.policyChanged ? [POLICY_CHANGED] : [];
   const problem = q.policy instanceof PolicyError ? q.policy : q.policy && policyProblem(c, q.policy, q.today);
@@ -2342,7 +2834,8 @@ function decide(c, q) {
     if (name !== "agent_error_rate" && v?.kind === "worse")
       raw.push({ target: { metric: name }, kind: "worse", text: `${name} is worse: ${describeVerdict(v)}` });
   }
-  for (const l of limits) if (!l.proven) raw.push({ target: l.target, kind: "not_proven", text: renderLimit(l) });
+  for (const l of limits)
+    if (!l.proven) raw.push({ target: l.target, kind: "not_proven", text: renderLimit(l, q.project) });
   const exceptions = policy?.exceptions ?? [];
   const expired = exceptions.filter((e) => exceptionState(e, q.today) === "expired");
   const inForce = exceptions.filter((e) => exceptionState(e, q.today) === "in_force");
@@ -2463,7 +2956,7 @@ function acceptanceOf(d, q) {
     by,
     failures.map((f) => ({ target: f.target, kind: f.kind }))
   ];
-  const idempotencyKey = createHash("sha256").update(JSON.stringify(keyed), "utf8").digest("hex");
+  const idempotencyKey = createHash2("sha256").update(JSON.stringify(keyed), "utf8").digest("hex");
   return { body, idempotencyKey };
 }
 
@@ -2534,10 +3027,11 @@ var WORD = {
   better: "better"
 };
 var matches2 = (s, name) => s.scorer.name === name || s.scorer.id.toLowerCase() === name.toLowerCase();
+var wordOf = (v) => v.kind === "within_noise" ? verdictCell(v) : WORD[stateOf(v)];
 function stateOf(v) {
   return v.kind === "too_few" ? "too_few" : v.kind;
 }
-function scorerItem(c, name, missing) {
+function scorerItem(c, name, missing, trials) {
   const matched = c.cases.matched;
   const scorers = c.scorers.filter((s) => matches2(s, name));
   const both = scorers.find((s) => s.presentIn === "both");
@@ -2564,9 +3058,10 @@ function scorerItem(c, name, missing) {
     state = "not_judged";
   }
   if (why.length > 0 && state !== "worse") state = "not_judged";
-  const word = v ? WORD[stateOf(v)] : both.valueType === "label" ? WORD.counts : "no verdict";
+  const word = v ? wordOf(v) : both.valueType === "label" ? WORD.counts : "no verdict";
   const parts = [count2(matched, "matched case")];
   if (v) parts.push(count2(v.n, "usable pair"));
+  if (v && trials) parts.push(trialsText(trials));
   if (both.missing || both.errored) {
     const lost = [both.missing ? `${both.missing} missing` : "", both.errored ? `${both.errored} errored` : ""];
     extra.push(
@@ -2581,13 +3076,13 @@ function scorerItem(c, name, missing) {
     ...v ? { pairs: v.n } : {}
   };
 }
-function metricItem(c, name) {
+function metricItem(c, name, trials) {
   const builtIn = name === "agent_error_rate";
   const ms = c.metrics.filter((x) => x.metric === name && x.builtIn === builtIn);
   const m = builtIn ? ms[0] : ms.find((x) => x.presentIn === "both");
   if (!m?.verdict) {
     const why = [
-      builtIn ? "it is not in the comparison" : m ? "it has no verdict" : ms.some((x) => x.presentIn === "candidate") ? "only this run has it" : ms.some((x) => x.presentIn === "baseline") ? "only the baseline has it" : "neither run has it"
+      builtIn ? "it is not in the comparison" : m ? m.directionSource === "unset" && m.informational !== true ? "its direction is not set" : "it has no verdict" : ms.some((x) => x.presentIn === "candidate") ? "only this run has it" : ms.some((x) => x.presentIn === "baseline") ? "only the baseline has it" : "neither run has it"
     ];
     return { name, state: "not_judged", why, line: `${name}: not compared: ${why[0]}` };
   }
@@ -2596,7 +3091,7 @@ function metricItem(c, name) {
     name,
     state: stateOf(v),
     why: [],
-    line: `${name}: ${WORD[stateOf(v)]}; ${count2(c.cases.matched, "matched case")}, ${count2(v.n, "usable pair")}`,
+    line: `${name}: ${wordOf(v)}; ${count2(c.cases.matched, "matched case")}, ${count2(v.n, "usable pair")}` + (trials ? `, ${trialsText(trials)}` : ""),
     pairs: v.n
   };
 }
@@ -2623,12 +3118,13 @@ function explainComparison(c, named2, decision, opts = {}) {
   const limitedScorers = decision.limits.flatMap((l) => "scorer" in l.target ? [l.target.scorer] : []);
   for (const n of [...named2, ...limitedScorers]) if (!judgedNames.some((x) => same(x, n))) judgedNames.push(n);
   const isLimited = (i) => limitedScorers.some((n) => same(n, i.name));
-  const scorers = judgedNames.map((n) => scorerItem(c, n, opts.missing ?? []));
-  const errorRate = metricItem(c, "agent_error_rate");
+  const scorers = judgedNames.map((n) => scorerItem(c, n, opts.missing ?? [], opts.trials));
+  const errorRate = metricItem(c, "agent_error_rate", opts.trials);
+  const informational2 = (n) => c.metrics.some((m) => m.metric === n && !m.builtIn && m.informational === true);
   const limitedMetrics = [
     ...new Set(decision.limits.flatMap((l) => "metric" in l.target ? [l.target.metric] : []))
-  ].filter((n) => n !== "agent_error_rate");
-  const metrics = limitedMetrics.map((n) => metricItem(c, n));
+  ].filter((n) => n !== "agent_error_rate" && !informational2(n));
+  const metrics = limitedMetrics.map((n) => metricItem(c, n, opts.trials));
   const all = [...scorers, errorRate];
   const judged2 = scorers.length > 0 ? scorers : [errorRate];
   const having = (items, ...states) => items.filter((i) => states.includes(i.state));
@@ -2723,7 +3219,7 @@ function explainComparison(c, named2, decision, opts = {}) {
       outcomeFails,
       /passes only because/.test(why) ? `What formyl couldn't judge was passed by ${allow}; the check fails on what's said below.` : "Nothing formyl compared fails the check; it fails on what's said below."
     ),
-    limits: renderLimits(decision.limits),
+    limits: renderLimits(decision.limits, { project: opts.project, estimates: opts.estimates }),
     decision: decisionLines(decision),
     evidence,
     gaps
@@ -3017,6 +3513,8 @@ async function runEval(input2, deps) {
     cwd: deps.cwd,
     git: deps.git,
     consoleUrl: deps.consoleUrl,
+    client: deps.client,
+    env: deps.env,
     ...deps.workspace !== void 0 ? { workspace: deps.workspace } : {},
     log: deps.log,
     ...deps.signal ? { signal: deps.signal } : {},
@@ -3670,7 +4168,7 @@ function render(r, limits, fit) {
     );
   if (r.compared && c) {
     out.push(
-      `${c.cases.matched} cases matched, ${c.cases.onlyBaseline} only in the baseline, ${c.cases.onlyCandidate} only in this run. Agent errors: ${c.agentErrors.baseline} in the baseline, ${c.agentErrors.candidate} in this run.`
+      `${c.cases.matched} cases matched, ${c.cases.onlyBaseline} only in the baseline, ${c.cases.onlyCandidate} only in this run; ${trialsText(trialsOf(r.compared.comparison, c))}. Agent errors: ${c.agentErrors.baseline} in the baseline, ${c.agentErrors.candidate} in this run.`
     );
     if (c.unfinished) out.push("Unfinished: a run lacks some outputs, so this compares only the cases both have.");
     if (r.compared.narrowed.length > 0)
@@ -3697,8 +4195,10 @@ function render(r, limits, fit) {
     out.push(traces(c), "");
     const limited = (r.compared.limited?.scorers.length ?? 0) + (r.compared.limited?.metrics.length ?? 0) > 0;
     out.push(
-      `<sub>Bold rows can fail the check: the scorers named in \`scorers\`${limited ? `, what ${POLICY_FILE} limits` : ""}, and agent_error_rate. A verdict is better or worse when the 95% interval excludes zero and the sign test agrees at ${SIGNIFICANCE * 100}%; too few below ${MIN_CASES} cases. Change is this run minus the baseline.</sub>`
+      `<sub>Bold rows can fail the check: the scorers named in \`scorers\`${limited ? `, what ${POLICY_FILE} limits` : ""}, and agent_error_rate. A verdict is better or worse when the 95% interval excludes zero and the sign test agrees at ${SIGNIFICANCE * 100}%; too few below ${MIN_CASES} cases. Change is this run minus the baseline. ${NOISE_FOOTNOTE}</sub>`
     );
+    if (c.metrics.some((m) => m.directionSource === "name" || metricKind(m) === "unset"))
+      out.push(setDirectionLine2(r.compared.project));
   }
   if (acceptable(r)) out.push("", r.labelMissing ? CREATE_LABEL_LINE : ACCEPT_LINE);
   return `${out.join("\n").trimEnd()}
@@ -3722,6 +4222,7 @@ function titleOutcome(e, r) {
   if (r.status === "failed" && (r.unsent ?? 0) > 0) return ` (${label}; values not sent)`;
   return "";
 }
+var setDirectionLine2 = (project) => `<sub>Set a metric\u2019s direction in the console (Project settings \u2192 Metrics) or with ${code(setMetricCommand(project))}.</sub>`;
 var named = (s, names) => isNamed({ ...s.scorer, valueType: s.valueType }, names);
 var cells = (v) => v ? [
   signed(v.mean),
@@ -3734,26 +4235,35 @@ var where = (p) => `only in ${p === "baseline" ? "the baseline" : "this run"}`;
 function table(c, names, limited, others) {
   const rows = [];
   const onlyLimited = (s) => isNamed({ ...s.scorer, valueType: s.valueType }, limited?.scorers ?? []);
-  for (const m of c.metrics) {
+  const metricRow = (m) => {
     const gating = m.builtIn && m.metric === "agent_error_rate" || (limited?.metrics.includes(m.metric) ?? false);
     const v = m.verdict;
-    const word = m.presentIn === "both" ? verdictWord(v) : where(m.presentIn);
+    const kind2 = metricKind(m);
+    const word = m.presentIn !== "both" ? where(m.presentIn) : kind2 === "unset" ? "direction not set" : kind2 === "informational" ? "" : verdictCell(v);
     const worse = v?.kind === "worse";
-    rows.push({
+    const d = v ?? (kind2 === "judged" ? null : m.difference ?? null);
+    const unit = (text) => m.unit && text !== "" && text !== "\u2013" ? `${text} ${md(m.unit)}` : text;
+    const [change = "", span2 = "", n = "", ...rest] = v ? cells(v) : d ? [signed(d.mean), interval(d), String(d.n)] : [];
+    return {
       keep: gating,
       worse,
       cells: [
-        `${gating ? `**${md(m.metric)}**` : md(m.metric)}${m.direction === "lower_is_better" ? " (lower is better)" : ""}`,
+        `${gating ? `**${md(m.metric)}**` : md(m.metric)}${kind2 === "judged" ? directionWords(m) : ""}`,
         gating && worse ? `**${word}**` : word,
-        ...cells(v),
+        unit(change),
+        unit(span2),
+        n,
+        rest[0] ?? "",
+        rest[1] ?? "",
         m.missing ? `${m.missing} missing` : ""
       ]
-    });
-  }
+    };
+  };
+  for (const m of c.metrics) if (metricKind(m) !== "informational") rows.push(metricRow(m));
   for (const s of c.scorers) {
     const gating = named(s, names);
     const v = s.verdict;
-    const word = s.presentIn !== "both" ? where(s.presentIn) : s.labels ? "counts below" : verdictWord(v);
+    const word = s.presentIn !== "both" ? where(s.presentIn) : s.labels ? "counts below" : verdictCell(v);
     const worse = v?.kind === "worse";
     const left = [s.missing ? `${s.missing} missing` : "", s.errored ? `${s.errored} errored` : ""].filter(Boolean).join(", ");
     rows.push({
@@ -3767,13 +4277,21 @@ function table(c, names, limited, others) {
       ]
     });
   }
+  const informational2 = c.metrics.filter((m) => metricKind(m) === "informational").map(metricRow);
+  rows.push(...informational2);
   const optional = rows.filter((x) => !x.keep);
   const kept = new Set([...optional.filter((x) => x.worse), ...optional.filter((x) => !x.worse)].slice(0, others));
   const shown2 = rows.filter((x) => x.keep || kept.has(x));
+  const heading = shown2.findIndex((x) => informational2.includes(x));
+  const line = (x) => `| ${x.cells.join(" | ")} |`;
   const lines = [
     "| | verdict | change | 95% interval | cases | up/down/same | p | left out |",
     "| --- | --- | --- | --- | --- | --- | --- | --- |",
-    ...shown2.map((x) => `| ${x.cells.join(" | ")} |`)
+    ...heading === -1 ? shown2.map(line) : [
+      ...shown2.slice(0, heading).map(line),
+      "| **Informational** | | | | | | | |",
+      ...shown2.slice(heading).map(line)
+    ]
   ];
   if (shown2.length < rows.length)
     lines.push(`| \u2026${rows.length - shown2.length} more rows that can't fail the check, left out to fit | | | | | | | |`);
@@ -3806,7 +4324,8 @@ function caseTable(t, max) {
 function traces(c) {
   if (c.breakdown) {
     const bd = c.breakdown;
-    const row = (label, m, unit) => `${label} ${m.baseline === null ? "\u2013" : unit(m.baseline)} \u2192 ${m.candidate === null ? "\u2013" : unit(m.candidate)} (${verdictWord(m.verdict)})`;
+    const word = (v) => noiseCheck(v) === null ? ` (${verdictWord(v)})` : `, ${verdictCell(v)}`;
+    const row = (label, m, unit) => `${label} ${m.baseline === null ? "\u2013" : unit(m.baseline)} \u2192 ${m.candidate === null ? "\u2013" : unit(m.candidate)}${word(m.verdict)}`;
     return `Traces (${bd.cases} cases traced in both runs): ${row("cost per case", bd.costPerCase, (n) => `$${fmt(n / 1e6)}`)}; ${row("time per case", bd.durationPerCase, (n) => `${fmt(n / 1e6)} s`)}.`;
   }
   if (!c.breakdownReason || c.breakdownReason === "no_traces")
@@ -3863,7 +4382,7 @@ function statusFor(check, targetUrl) {
 }
 
 // src/version.ts
-var VERSION = "0.3.0";
+var VERSION2 = "0.4.0";
 
 // src/workflow.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
@@ -3974,7 +4493,7 @@ async function runAction(io) {
     apiUrl: inputs.githubApiUrl,
     token: inputs.githubToken,
     repository: event.pr.baseRepo,
-    version: VERSION,
+    version: VERSION2,
     ...io.githubFetch ? { fetch: io.githubFetch } : {}
   }) : null;
   const marker = commentMarker(inputs.project, inputs.datasetText, inputs.checkName);
@@ -4046,7 +4565,7 @@ async function mergeQueue(wf, inputs, event, io) {
     apiUrl: inputs.githubApiUrl,
     token: inputs.githubToken,
     repository: event.repository,
-    version: VERSION,
+    version: VERSION2,
     ...io.githubFetch ? { fetch: io.githubFetch } : {}
   }) : null;
   await postCheckOn(
@@ -4169,6 +4688,7 @@ async function evaluate(ctx) {
       cwd: io.cwd,
       git: git3,
       consoleUrl: ctx.consoleUrl,
+      client: { name: "action", version: VERSION2 },
       log: wf.log,
       ...signal ? { signal } : {}
     }
@@ -4294,11 +4814,13 @@ async function judge(ctx, q) {
     named: judged2,
     limited: { scorers: limitedOnly(c, compared.limited, inputs.scorers), metrics: limits.metrics },
     narrowed: compared.narrowed,
+    project: inputs.project,
     baselineUrl: runUrl(ctx.consoleUrl, inputs.project, comparison.baseline.id, q.run.workspace),
     comparisonUrl: compared.url,
     ...q.baselineLabel ? { baselineLabel: q.baselineLabel } : {},
     cases: await caseTables(api, comparison.baseline.id, q.run.id, c, judged2, wf)
   };
+  const trials = trialsOf(comparison, c);
   const stale = staleWarning(comparison.baseline.finishedAt, ctx.now());
   if (stale) report.warnings.push(stale);
   const extra = unnamedWorse(c, judged2, limits.metrics);
@@ -4318,11 +4840,18 @@ async function judge(ctx, q) {
         allowUncomparedName: "allow-uncompared",
         today,
         policyChanged: changed,
-        acceptedBy
+        acceptedBy,
+        project: inputs.project,
+        trials
       });
       report.explanation = explainComparison(c, inputs.scorers, d, {
         missing: compared.missing,
-        names: ACTION_NAMES
+        names: ACTION_NAMES,
+        project: inputs.project,
+        // How many cases would likely prove each unproven limit, asked once with the comparison: the label's events
+        // decide again with the same.
+        estimates: compared.estimates,
+        trials
       });
       return fill(d, null, extra);
     }
@@ -4650,7 +5179,7 @@ function unnamedWorse(c, named2, limitedMetrics) {
         `${s.scorer.name} is worse, but scorers doesn't name it, so it doesn't fail the check: ${describeVerdict(s.verdict)}`
       );
   for (const m of c.metrics)
-    if (!m.builtIn && !limitedMetrics.includes(m.metric) && m.presentIn === "both" && m.verdict?.kind === "worse")
+    if (!m.builtIn && m.informational !== true && !limitedMetrics.includes(m.metric) && m.presentIn === "both" && m.verdict?.kind === "worse")
       notes.push(`the metric ${m.metric} is worse (a metric doesn't fail the check): ${describeVerdict(m.verdict)}`);
   return notes;
 }
@@ -4811,6 +5340,7 @@ async function rerunBase(ctx, result, pr, command) {
         consoleUrl: ctx.consoleUrl,
         // Read once, by the pull request's run.
         workspace: result.workspace,
+        client: { name: "action", version: VERSION2 },
         log: wf.log,
         ...signal ? { signal } : {}
       }
