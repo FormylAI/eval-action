@@ -39,7 +39,8 @@ inputs:
   baseline:
     description: >-
       `main`: the default branch's newest finished run of the same dataset version. `rerun`: run the same command on
-      the pull request's base commit, as a run named `base-<sha7>`, and compare with that.
+      the pull request's base commit (as a run named `base-<sha7>`) and on the change interleaved in one pass, never
+      reusing an earlier base run, and compare the two.
     required: false
     default: main
   require-baseline:

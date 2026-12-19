@@ -386,7 +386,7 @@ comparison counts it `errored`. A judge's verdict gates the check as any scorer'
 **What a judge costs, on every pull request:** each pull request's run calls your provider once per `ok` output per
 judge trial (again when the provider is down or its answer can't be read), billed to your provider key, not to formyl.
 A dataset of 50 cases, `trials: 1`, and a judge of 3 trials is at least 150 calls a push; `baseline: rerun` runs the
-base commit too, doubling it the first time. What they cost is the run's `judgeCost` (`GET /v1/runs/{runId}`, and each
+base commit too, doubling it on every push. What they cost is the run's `judgeCost` (`GET /v1/runs/{runId}`, and each
 run of the comparison in `comparison-json`), which the run's page on the console (`run-url`) shows; calls whose model
 formyl has no price for are counted there as unpriced, never as free.
 
@@ -427,7 +427,8 @@ The run is named `pr-<number>` on a pull request, and `<branch>@<commit>` otherw
 The Action records the run's environment, as `formyl eval` does: the OS, CPUs, runtime, concurrency, trials and a hash
 of the host name with the workspace (the host name is never sent). A `FORMYL_ENV_<NAME>` variable in the step's `env`
 adds a setting of your own: `env: FORMYL_ENV_GPU: mi350x` records `gpu: mi350x` with the run, to be compared with
-another run's.
+another run's. When the candidate's settings differ from the baseline's, the comparison prints a warning: your own keys
+and `concurrency` warn, and nothing changes the verdict.
 
 ## The baseline
 
@@ -437,22 +438,25 @@ another run's.
   too (or on a schedule), so there is a fresh one. The comment gives its age, with a warning when it is over 7 days
   old. A pull request's own run is recorded on its head branch, and never on its base branch or the default branch
   (a pull request from a fork, or from the default branch into another, is recorded with no branch), so it never
-  becomes another pull request's baseline.
+  becomes another pull request's baseline. The two runs were made separately, so every `baseline: main` comment that
+  compares now carries the line "The order wasn't controlled: the runs were made separately."
 - **`baseline: rerun`**: the Action takes the pull request's base commit (the merge commit's first parent when the
   checkout is the merge commit, as `actions/checkout` leaves a pull request: the base this run was tested against;
   else the event's base SHA), fetches it if needed, checks it out in a work tree of its own (with no git hooks),
-  runs `base-setup` there if you give one, then the same command over the same dataset version and scorers, as a run
-  named `base-<sha7>`, and compares with that run. A finished `base-<sha7>` run of that commit, dataset version,
-  trials and scorers is reused, so a second push on the same base doesn't run it again. It takes twice as long the
-  first time, and needs no run on the base branch.
+  runs `base-setup` there if you give one, then runs the base and the change interleaved in one pass, the same
+  command over the same dataset version and scorers (the base as a run named `base-<sha7>`), alternating which goes
+  first case by case, and compares the two. An earlier `base-<sha7>` run is never reused, so every push costs both
+  runs, and it needs no run on the base branch. The comparison says whether the order mattered.
   In a private repository, `actions/checkout` must keep its credentials (`persist-credentials`, its default) so the
   base commit can be fetched. The base run is recorded at its commit with no branch, so it never becomes a `main`
   baseline. Off a pull request there is no base to run: no baseline.
 
 No baseline (none on the branch yet, or `rerun` off a pull request) is gray: the pull request can merge, and the
 comment says nothing was compared. With limits set, it says `Limits not tested: there's no baseline of this dataset
-version yet.` `require-baseline` makes it red. That covers the first pull request after setup, and the one that
-changes the dataset's version; once it merges, the base branch's run is the new baseline.
+version yet.` `require-baseline` makes it red. Under `baseline: main` the comment also names the base branch's newest
+run of another version of the dataset, if there is one, and says what to do: a run of another version is named, never
+compared. That covers the first pull request after setup, and the one that changes the dataset's version; once it
+merges, the base branch's run is the new baseline.
 
 The baseline is found by branch and dataset version only, never by scorers: a pull request can't switch the gate off
 by naming a scorer the baseline lacks; that scorer is "not compared", and the check fails closed. So to add a scorer to
@@ -542,7 +546,9 @@ a pull request (a push, `workflow_dispatch`) there is no comment: the job summar
 applies as on a pull request. Names your team wrote (scorers, runs, cases, outcomes) are escaped, so they show as
 written, and can't mention anyone or link an issue. GitHub refuses comments over 65,536 characters: the case tables are
 left out first, then the rows that can't fail the check, and the comment says so; the run's page has everything. The
-report's summary is the same text, within GitHub's limit for a check's summary.
+report's summary is the same text, within GitHub's limit for a check's summary. For a metric declared a ratio, plain
+text under the table gives each run's total (the sum of the numerator over the sum of the denominator) and how it
+changed: a figure for reading, never bold, never a verdict, and it can't fail the check.
 
 ## Licence
 

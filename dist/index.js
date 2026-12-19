@@ -3,7 +3,7 @@ import { createRequire as __formylRequire } from 'node:module';const require = _
 // ../cli/src/runner.ts
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { access, mkdtemp, rm as rm2 } from "node:fs/promises";
+import { access, mkdtemp, rm as rm3 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join as join3, resolve as resolve2 } from "node:path";
 
@@ -53,6 +53,19 @@ var HIGHER = new Set(WORDS.higher);
 var LOWER = new Set(WORDS.lower);
 var LOWER_BEFORE_PER = new Set(WORDS.lowerBeforePer);
 var UNCLEAR = new Set(WORDS.unclear);
+
+// ../../packages/stats/src/order.ts
+import { createHash } from "node:crypto";
+function alternateOrder(seed, keys) {
+  const hashed = keys.map((key) => ({ key, hex: createHash("sha256").update(`${seed}
+${key}`, "utf8").digest("hex") }));
+  hashed.sort((a, b) => a.hex < b.hex ? -1 : a.hex > b.hex ? 1 : a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const order = /* @__PURE__ */ new Map();
+  hashed.forEach(({ key }, i) => {
+    order.set(key, i % 2 === 0 ? "AB" : "BA");
+  });
+  return order;
+}
 
 // ../../packages/stats/src/rule.ts
 var MIN_CASES = 10;
@@ -140,7 +153,7 @@ function normalQuantile(p) {
 var Z_GATE = normalQuantile(1 - (1 - GATE_LEVEL) / 2);
 
 // ../../packages/eval-core/src/decide.ts
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash3 } from "node:crypto";
 
 // ../../node_modules/.pnpm/openapi-fetch@0.17.0/node_modules/openapi-fetch/dist/index.mjs
 var PATH_PARAM_RE = /\{[^{}]+\}/g;
@@ -650,6 +663,222 @@ var Interrupted = class extends FormylError {
   name = "Interrupted";
 };
 
+// ../../packages/eval-core/src/terminal.ts
+var UNSAFE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
+var hex4 = (unit) => unit.toString(16).padStart(4, "0");
+function terminalText(text) {
+  return text.replace(UNSAFE, (c) => {
+    const cp = c.codePointAt(0) ?? 0;
+    return cp > 65535 ? `\\u{${cp.toString(16)}}` : `\\u${hex4(cp)}`;
+  });
+}
+function terminalLines(text) {
+  return text.split("\n").map(terminalText).join("\n");
+}
+
+// ../../packages/eval-core/src/words.ts
+var signed = (n) => n === null || n === void 0 ? "\u2013" : `${n > 0 ? "+" : n < 0 ? "\u2212" : ""}${fmt(Math.abs(n))}`;
+function fmt(n) {
+  if (n === 0) return "0";
+  if (Math.abs(n) >= 1e3) return n.toFixed(0);
+  return String(Number(n.toPrecision(3)));
+}
+var interval = (v) => v.low === null ? "\u2013" : `[${signed(v.low)}, ${signed(v.high)}]`;
+var describeVerdict = (v) => `mean change ${signed(v.mean)}, 95% interval ${interval(v)} over ${v.n} cases, sign test p ${fmt(v.signTest.p)}`;
+function directionWords(m) {
+  const lower = m.direction === "lower_is_better";
+  if (m.directionSource === void 0) return lower ? " (lower is better)" : "";
+  const words = lower ? " (lower is better)" : " (higher is better)";
+  return m.directionSource === "name" ? `${words} (guessed)` : words;
+}
+var metricKind = (m) => m.informational === true ? "informational" : m.directionSource === "unset" ? "unset" : "judged";
+var shellWord = (word) => /^[A-Za-z0-9_./:@%+,-][A-Za-z0-9_./:@%+=,-]*$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
+function setMetricCommand(project) {
+  const p = project === void 0 ? "<project>" : shellWord(project);
+  return project?.startsWith("-") === true ? `formyl projects set-metric --direction higher|lower|informational -- ${p} <name>` : `formyl projects set-metric ${p} <name> --direction higher|lower|informational`;
+}
+function verdictWord(v) {
+  if (!v) return "not compared";
+  if (v.kind === "within_noise") return "within noise";
+  if (v.kind === "too_few") return `too few (<${MIN_CASES})`;
+  return v.kind;
+}
+function trialsOf(comparison, candidate) {
+  const c = candidate ?? comparison.candidates[0];
+  return { baseline: comparison.baseline.trials, candidate: c?.run.trials ?? comparison.baseline.trials };
+}
+function trialsText(t) {
+  const a = (n) => `${n} trial${n === 1 ? "" : "s"} a case`;
+  return t.baseline === t.candidate ? a(t.baseline) : `${a(t.baseline)} in the baseline, ${t.candidate} in this run`;
+}
+function noiseCheck(v) {
+  if (v?.kind !== "within_noise") return null;
+  const interval2 = v.noiseBecause?.includes("interval") === true;
+  const sign = v.noiseBecause?.includes("sign_test") === true;
+  return interval2 && sign ? "both checks" : interval2 ? "interval" : sign ? "sign test" : null;
+}
+function describeNoise(v, trials) {
+  const check = noiseCheck(v);
+  if (check === null) return describeVerdict(v);
+  const { positive, negative, zero, p } = v.signTest;
+  const tail = trials === void 0 ? "" : `, ${trialsText(trials)}`;
+  if (positive === 0 && negative === 0) return `no case changed; ${v.n} cases${tail}`;
+  const counts = `${positive} rose, ${negative} fell${zero > 0 ? `, ${zero} same` : ""}, p ${fmt(p)}`;
+  const range = `the 95% interval ${interval(v)}`;
+  const why = check === "interval" ? `${range} includes zero, though the sign test finds a shift (${counts})` : check === "sign test" ? `${range} excludes zero, but the sign test doesn't agree (${counts})` : `${range} includes zero, and the sign test finds no clear shift (${counts})`;
+  return `${why}; mean change ${signed(v.mean)} over ${v.n} cases${tail}`;
+}
+function verdictCell(v) {
+  const check = noiseCheck(v);
+  return check === null ? verdictWord(v) : `${verdictWord(v)} (${check})`;
+}
+var NOISE_FOOTNOTE = "Within noise names the check that held it back: the interval (it includes zero), the sign test (it doesn't agree), or both.";
+function digitsOf(x, points, digits) {
+  const a = Math.abs(x);
+  if (points) return a.toFixed(digits);
+  if (a === 0) return "0";
+  if (a >= 10 ** digits) return a.toFixed(0);
+  return String(Number(a.toPrecision(digits)));
+}
+var orderMattered = (e) => e !== null && e !== void 0 && (e.low > 0 || e.high < 0);
+function orderMatteredSentence(e, { points, unit }) {
+  const start = points ? 1 : 3;
+  const text = (x, digits) => points ? digitsOf(x * 100, true, digits) : digitsOf(x, false, digits);
+  const end = (x) => {
+    let digits = start;
+    while (digits < start + 8 && x !== 0 && Number(text(x, digits)) === 0) digits++;
+    return text(x, digits);
+  };
+  const [from, to] = [Math.abs(e.low), Math.abs(e.high)].sort((a, b) => a - b);
+  const u = points ? " points" : unit ? ` ${unit}` : "";
+  return `The order mattered: the candidate measured ${end(Math.abs(e.mean))}${u} ${e.mean < 0 ? "less" : "more"} when it ran second (${end(from)} to ${end(to)}). The result over both orders is what's used.`;
+}
+var UNPAIRED_NOTE = "The order wasn't controlled: the runs were made separately.";
+function orderLines(c) {
+  const metric = (m) => orderMattered(m.orderEffect) ? [`${m.metric}: ${orderMatteredSentence(m.orderEffect, { points: false, unit: m.unit ?? null })}`] : [];
+  return [
+    ...c.metrics.filter((m) => metricKind(m) !== "informational").flatMap(metric),
+    ...c.scorers.flatMap(
+      (s) => orderMattered(s.orderEffect) ? [`${s.scorer.name}: ${orderMatteredSentence(s.orderEffect, { points: s.valueType === "boolean" })}`] : []
+    ),
+    ...c.metrics.filter((m) => metricKind(m) === "informational").flatMap(metric)
+  ];
+}
+var TOTALS_HEADING = "Totals across cases, not verdicts (a case counts in proportion to its denominator):";
+var grouped = (digits) => /^\d+$/.test(digits) ? digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",") : digits;
+var minus = (n, text) => n < 0 ? `\u2212${text}` : text;
+function totalText(n) {
+  if (n === 0) return "0";
+  const a = Math.abs(n);
+  const text = Number(a.toPrecision(3)) >= 1e3 ? grouped(a.toFixed(0)) : a.toPrecision(3);
+  return minus(n, text);
+}
+var percentText = (x) => `${x > 0 ? "+" : x < 0 ? "\u2212" : ""}${Math.abs(x * 100).toFixed(1)}%`;
+function pooledChange(p) {
+  if (p.change.value !== null) return percentText(p.change.value);
+  return p.difference && p.difference.value !== null ? signed(p.difference.value) : "\u2013";
+}
+function pooledInterval(p) {
+  if (p.reason === "too_few") return `too few cases for an interval (<${MIN_CASES})`;
+  if (p.reason !== null && p.reason !== void 0) return "\u2013";
+  const ends = p.change.value === null ? p.difference : p.change;
+  if (!ends || ends.low === null || ends.high === null) return "\u2013";
+  return p.change.value === null ? `[${signed(ends.low)}, ${signed(ends.high)}]` : `[${percentText(ends.low)}, ${percentText(ends.high)}]`;
+}
+function noTotalReason(p) {
+  const t = terminalText;
+  if (p.reason === "no_cases") return "no case has both parts in both runs";
+  if (p.reason === "no_denominator") {
+    const where2 = p.baseline?.total === null && p.candidate?.total === null ? "both runs" : p.candidate?.total === null ? "this run" : "the baseline";
+    return `no total (${t(p.denominator)} sums to 0 in ${where2})`;
+  }
+  if (p.baseline === null || p.candidate === null) return `not computed (${t(p.reason ?? "unknown")})`;
+  return null;
+}
+function totalLine(m) {
+  const p = m.pooled;
+  if (!p) return null;
+  const t = terminalText;
+  const head = `  ${t(m.metric)} = ${t(p.numerator)} / ${t(p.denominator)}:`;
+  const why = noTotalReason(p);
+  if (why !== null) return `${head} ${why}`;
+  if (p.baseline === null || p.candidate === null) return null;
+  const total = (s) => s.total === null ? "\u2013" : totalText(s.total);
+  const change = pooledChange(p);
+  const interval2 = pooledInterval(p);
+  const left = p.leftOut > 0 ? `, ${p.leftOut} trial${p.leftOut === 1 ? "" : "s"} left out` : "";
+  return `${head} ${total(p.baseline)} \u2192 ${total(p.candidate)}${m.unit ? ` ${t(m.unit)}` : ""}, ${change} ${p.reason === "too_few" ? `(${interval2})` : interval2}, ${p.cases} case${p.cases === 1 ? "" : "s"}${left}`;
+}
+function fewCasesNote(p) {
+  if (p.cases < MIN_CASES || p.effectiveCases === null || p.effectiveCases >= MIN_CASES) return null;
+  return `Most of the ${terminalText(p.denominator)} is in a few cases (about ${Math.round(p.effectiveCases)} cases' worth), so this total and its interval rest on them.`;
+}
+var casesOf = (n) => `${n} case${n === 1 ? "" : "s"}`;
+function notComparableReason(reason, candidate, baseline) {
+  const t = terminalText;
+  if (reason === "other_version") {
+    const counts = candidate.caseCount === baseline.caseCount ? `v${candidate.version}, not v${baseline.version} (${casesOf(candidate.caseCount)} each)` : `v${candidate.version} with ${casesOf(candidate.caseCount)}, not v${baseline.version} with ${baseline.caseCount === 1 ? casesOf(1) : baseline.caseCount}`;
+    return `another version of ${t(candidate.name)}: ${counts}`;
+  }
+  if (reason === "other_dataset") return `another dataset: ${t(candidate.name)}, not ${t(baseline.name)}`;
+  if (reason === "other_project") return "a run of another project";
+  if (reason === "failed") return "the run failed";
+  return `formyl can't compare it with the baseline (${t(reason)})`;
+}
+function notComparableLine(candidateName, baselineName, reasonText) {
+  return `${terminalText(candidateName)} can't be compared with ${terminalText(baselineName)}: ${reasonText}`;
+}
+function describeNotComparable(what, body) {
+  const b = body;
+  if (b?.error !== "dataset_versions_differ" || !Array.isArray(b.runs)) return null;
+  const readable = (r) => {
+    const x = r;
+    return typeof x?.name === "string" && typeof x.dataset?.name === "string" && typeof x.dataset.version === "number" && typeof x.dataset.caseCount === "number" && Array.isArray(x.reasons);
+  };
+  if (!b.runs.every(readable)) return null;
+  const [base, ...others] = b.runs;
+  if (!base) return null;
+  const lines = others.filter((r) => r.reasons.length > 0).map(
+    (r) => notComparableLine(
+      r.name,
+      base.name,
+      r.reasons.map((x) => notComparableReason(String(x), r.dataset, base.dataset)).join("; ")
+    )
+  );
+  if (lines.length === 0) return null;
+  return `${what}: ${lines.join("; ")} (422 dataset_versions_differ)`;
+}
+function cut40(s) {
+  const chars = Array.from(s);
+  return chars.length > 40 ? `${chars.slice(0, 40).join("")}\u2026` : s;
+}
+function settingsChanges(diffs, style, esc = (s) => s) {
+  const value = (v) => v === null ? "not set" : esc(cut40(String(v)));
+  return diffs.filter((d) => d.warns === true).map((d) => {
+    const change = `${value(d.baseline)} \u2192 ${value(d.candidate)}`;
+    return style === "arrow" ? `${esc(cut40(d.key))} ${change}` : `${esc(cut40(d.key))} (${change})`;
+  });
+}
+function settingsLine(c, esc = (s) => s) {
+  if (!c.baselineRecorded && !c.candidateRecorded) return null;
+  if (!c.baselineRecorded || !c.candidateRecorded)
+    return `Settings: ${c.baselineRecorded ? "this run" : "the baseline"} didn't record them, so formyl can't say whether they differ.`;
+  const changes = settingsChanges(c.diffs ?? [], "arrow", esc);
+  return changes.length === 0 ? null : `Settings differ from the baseline and could skew this comparison: ${changes.join(", ")}`;
+}
+function comparisonSettingsLine(comparison, c, esc) {
+  if (comparison.baseline.environment === void 0 && c.run.environment === void 0 && c.environmentDiffers === void 0)
+    return null;
+  return settingsLine(
+    {
+      baselineRecorded: (comparison.baseline.environment ?? null) !== null,
+      candidateRecorded: (c.run.environment ?? null) !== null,
+      diffs: c.environmentDiffers ?? null
+    },
+    esc
+  );
+}
+
 // ../../packages/eval-core/src/api.ts
 var RETRY_STATUSES = /* @__PURE__ */ new Set([429, 500, 502, 503, 504]);
 var TRIES = 6;
@@ -688,6 +917,10 @@ function retryAfterMs(response) {
   return Math.min(Number(value) * 1e3, MAX_WAIT_MS);
 }
 function describeRefusal(what, status, body, unauthorized) {
+  if (status === 422) {
+    const words = describeNotComparable(what, body);
+    if (words !== null) return words;
+  }
   const code2 = body?.error;
   const text = typeof body === "string" ? body : JSON.stringify(body ?? null);
   const detail = text.length > 1e3 ? `${text.slice(0, 1e3)}\u2026` : text;
@@ -831,7 +1064,7 @@ function createApi(options) {
     ),
     listRuns: (query) => read(
       "listing the runs",
-      () => client.GET("/v1/runs", { params: { query: { ...query, limit: 50 } } })
+      () => client.GET("/v1/runs", { params: { query: { limit: 50, ...query } } })
     ),
     listOutputs: (runId, cursor) => read(
       "reading the run's outputs",
@@ -896,13 +1129,13 @@ async function* paged(page, items) {
 }
 
 // ../../packages/eval-core/src/engine.ts
-import { randomUUID } from "node:crypto";
+import { randomUUID as randomUUID2 } from "node:crypto";
 import { mkdir, open, readFile as readFile2, rm } from "node:fs/promises";
 import * as os from "node:os";
 import { dirname, join } from "node:path";
 
 // ../../packages/eval-core/src/environment.ts
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 
 // ../../packages/eval-core/src/values.ts
 var OUTPUT_LIMIT_BYTES = 262144;
@@ -1114,7 +1347,7 @@ function teamEnvironmentFromEnv(env) {
   return team;
 }
 function hostHash(hostname2) {
-  return createHash("sha256").update(hostname2).digest("hex");
+  return createHash2("sha256").update(hostname2).digest("hex");
 }
 function withEnvironment(metadata, record) {
   if (metadata && Object.hasOwn(metadata, FORMYL_ENVIRONMENT_KEY))
@@ -1158,6 +1391,36 @@ async function defaultBranch(cwd, env, flag) {
     }
   }
   return { branch: "main", from: "the default, main" };
+}
+
+// ../../packages/eval-core/src/pair.ts
+import { randomBytes, randomUUID } from "node:crypto";
+var RUN_PAIR_KEY = "formyl.pairing";
+var RUN_PAIR_RULE = "alternate-v1";
+var PAIR_RESUME_MESSAGE = "a paired run can't be resumed yet: start a new pair instead";
+var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var SEED = /^[0-9a-f]{32}$/;
+function newRunPair() {
+  return { id: randomUUID(), seed: randomBytes(16).toString("hex") };
+}
+function withRunPair(metadata, record) {
+  refuseRunPairKey(metadata);
+  return checkRunMetadata({ ...metadata, [RUN_PAIR_KEY]: record }, "metadata");
+}
+function refuseRunPairKey(metadata) {
+  if (metadata && Object.hasOwn(metadata, RUN_PAIR_KEY))
+    throw new UsageError(`metadata key \`${RUN_PAIR_KEY}\` is formyl's own`);
+}
+function runPairOf(metadata) {
+  if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) return null;
+  const r = metadata[RUN_PAIR_KEY];
+  if (r === null || typeof r !== "object" || Array.isArray(r)) return null;
+  const { id, role, rule, seed } = r;
+  if (typeof id !== "string" || !UUID.test(id)) return null;
+  if (role !== "baseline" && role !== "candidate") return null;
+  if (rule !== RUN_PAIR_RULE) return null;
+  if (typeof seed !== "string" || !SEED.test(seed)) return null;
+  return { id, role, rule, seed };
 }
 
 // ../../packages/eval-core/src/engine.ts
@@ -1206,7 +1469,7 @@ async function findDataset(api, project, wanted) {
   if (!version) throw new UsageError(`dataset ${dataset.name} has no version ${number}`);
   return { id: dataset.id, name: dataset.name, version: version.number, caseCount: version.caseCount };
 }
-var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var UUID2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var JUDGE_TRIALS = { min: 1, max: 5, default: 1 };
 function judgeTrialsOf(config) {
   const t = config !== null && typeof config === "object" && !Array.isArray(config) ? config.trials : void 0;
@@ -1232,7 +1495,7 @@ async function resolveScorers(api, project, wanted) {
   );
   for (const want of wanted) {
     let scorer;
-    if (UUID.test(want)) {
+    if (UUID2.test(want)) {
       all ??= await listed2(void 0, true);
       scorer = all.find((s) => s.id.toLowerCase() === want.toLowerCase());
     } else {
@@ -1307,10 +1570,10 @@ function createBatcher(api, runId, limits, onFailure, journal) {
     await api.completeOutputs(
       runId,
       items.map((i) => i.output),
-      randomUUID()
+      randomUUID2()
     );
     for (let i = 0; i < scores.length; i += SCORES_LIMIT)
-      await api.uploadScores(runId, scores.slice(i, i + SCORES_LIMIT), randomUUID());
+      await api.uploadScores(runId, scores.slice(i, i + SCORES_LIMIT), randomUUID2());
   };
   const flush = () => {
     if (timer) clearTimeout(timer);
@@ -1336,6 +1599,47 @@ function createBatcher(api, runId, limits, onFailure, journal) {
     async drain() {
       await flush();
       if (failure) throw failure;
+    }
+  };
+}
+async function reserveOutputs(api, runId, pairs) {
+  const { outputs } = await api.createOutputs(
+    runId,
+    pairs.map((p) => ({ caseKey: p.caseKey, trial: p.trial }))
+  );
+  return pairs.map((_, j) => {
+    const ref = outputs[j];
+    if (!ref) throw new FormylError("reserving outputs: the answer is missing outputs");
+    return ref.id;
+  });
+}
+function createTally(log, todo, before, batcher, label = "") {
+  const counts = { ran: 0, ok: 0, errors: 0, before };
+  const problems = [];
+  let shownErrors = 0;
+  let lastProgress = Date.now();
+  return {
+    counts,
+    add(job, done) {
+      for (const text of done.problems) problems.push({ caseKey: job.caseKey, trial: job.trial, text });
+      const { output } = done;
+      counts.ran++;
+      if (output.status === "ok") counts.ok++;
+      else {
+        counts.errors++;
+        if (shownErrors++ < 5) log(`${label}${job.caseKey}/${job.trial}: ${(output.error ?? "").split("\n")[0]}`);
+        else if (shownErrors === 6) log(`${label}(more errors are not shown here; the run has them all)`);
+      }
+      if (Date.now() - lastProgress > 5e3 || counts.ran === todo) {
+        lastProgress = Date.now();
+        log(`${label}${counts.ran} of ${todo} outputs run (${counts.errors} errors)`);
+      }
+      batcher.add({ output, scores: done.scores });
+    },
+    /** The problems, by case key and trial, each named `<caseKey>/<trial>: `. */
+    problems() {
+      problems.sort((a, b) => a.caseKey === b.caseKey ? a.trial - b.trial : a.caseKey < b.caseKey ? -1 : 1);
+      return problems.map((p) => `${p.caseKey}/${p.trial}: ${p.text}`);
     }
   };
 }
@@ -1388,13 +1692,22 @@ async function resendJournal(api, runId, path, completed, scorers) {
     ([key, x]) => completed.has(pairKey(x.caseKey, x.trial)) && !have.has(key) && scorers.some((s) => s.kind === "upload" && s.name === x.scorer)
   ).map(([, x]) => x);
   for (let i = 0; i < send.length; i += SCORES_LIMIT)
-    await api.uploadScores(runId, send.slice(i, i + SCORES_LIMIT), randomUUID());
+    await api.uploadScores(runId, send.slice(i, i + SCORES_LIMIT), randomUUID2());
   return send.length;
 }
 var isNamed = (s, named2) => named2.includes(s.name) || named2.some((n) => n.toLowerCase() === s.id.toLowerCase());
 function refusePairwise(scorers, named2) {
   const pairwise = scorers.filter((s) => s.valueType === "preference" && isNamed(s, named2));
   if (pairwise.length > 0) throw new UsageError(pairwiseScorerMessage(pairwise));
+}
+async function newRunParts(api, project, wanted, named2, checkScorers) {
+  const dataset = await findDataset(api, project, wanted);
+  if (dataset.caseCount === 0)
+    throw new UsageError(`${dataset.name}@${dataset.version} has no cases: add some before running it`);
+  const scorers = await resolveScorers(api, project, named2);
+  refusePairwise(scorers, named2);
+  checkScorers?.(scorers);
+  return { dataset, scorers };
 }
 async function environmentRecord(input2, deps) {
   const fromEnv = teamEnvironmentFromEnv(deps.env);
@@ -1431,6 +1744,11 @@ async function runEvaluation(input2, deps) {
   const completed = /* @__PURE__ */ new Set();
   if (input2.resume) {
     const detail = await api.getRun(input2.resume);
+    const runPair = runPairOf(detail.metadata);
+    if (runPair)
+      throw new UsageError(
+        `run ${detail.id} is the ${runPair.role} of pair ${runPair.id}, and ${PAIR_RESUME_MESSAGE}; the pair's runs stay running`
+      );
     if (input2.dataset && (input2.dataset.name !== detail.dataset.name && input2.dataset.name !== detail.dataset.id || input2.dataset.version !== void 0 && input2.dataset.version !== detail.dataset.version))
       throw new UsageError(
         `run ${detail.id} is of ${detail.dataset.name}@${detail.dataset.version}, not ${input2.dataset.name}${input2.dataset.version ? `@${input2.dataset.version}` : ""}`
@@ -1462,12 +1780,8 @@ async function runEvaluation(input2, deps) {
     before = completed.size;
   } else {
     if (!input2.dataset) throw new UsageError("--dataset is required (or --resume <runId>)");
-    dataset = await findDataset(api, project, input2.dataset);
-    if (dataset.caseCount === 0)
-      throw new UsageError(`${dataset.name}@${dataset.version} has no cases: add some before running it`);
-    scorers = await resolveScorers(api, project, input2.scorers);
-    refusePairwise(scorers, input2.scorers);
-    deps.checkScorers?.(scorers);
+    ({ dataset, scorers } = await newRunParts(api, project, input2.dataset, input2.scorers, deps.checkScorers));
+    refuseRunPairKey(input2.metadata);
     const metadata = withEnvironment(input2.metadata, await environmentRecord(input2, deps));
     run = await api.createRun({
       project,
@@ -1530,40 +1844,16 @@ async function runEvaluation(input2, deps) {
       );
       for (let i = 0; i < pairs.length; i += RESERVE_LIMIT) {
         const chunk = pairs.slice(i, i + RESERVE_LIMIT);
-        const { outputs } = await api.createOutputs(
-          run.id,
-          chunk.map((p) => ({ caseKey: p.caseKey, trial: p.trial }))
-        );
-        for (const [j, p] of chunk.entries()) {
-          const ref = outputs[j];
-          if (!ref) throw new FormylError("reserving outputs: the answer is missing outputs");
-          yield { ...p, outputId: ref.id };
-        }
+        const ids = await reserveOutputs(api, run.id, chunk);
+        for (const [j, p] of chunk.entries()) yield { ...p, outputId: ids[j] };
       }
     }
   }
-  const counts = { ran: 0, ok: 0, errors: 0, before };
-  const problems = [];
-  let shownErrors = 0;
-  let lastProgress = Date.now();
-  const todo = total - before;
+  const tally = createTally(log, total - before, before, batcher);
+  const { counts } = tally;
   const execute = async (job) => {
     const done = await deps.execute(job, { run, scorers, signal: controller2.signal });
-    if (!done) return;
-    for (const text of done.problems) problems.push({ caseKey: job.caseKey, trial: job.trial, text });
-    const { output } = done;
-    counts.ran++;
-    if (output.status === "ok") counts.ok++;
-    else {
-      counts.errors++;
-      if (shownErrors++ < 5) log(`${job.caseKey}/${job.trial}: ${(output.error ?? "").split("\n")[0]}`);
-      else if (shownErrors === 6) log("(more errors are not shown here; the run has them all)");
-    }
-    if (Date.now() - lastProgress > 5e3 || counts.ran === todo) {
-      lastProgress = Date.now();
-      log(`${counts.ran} of ${todo} outputs run (${counts.errors} errors)`);
-    }
-    batcher.add({ output, scores: done.scores });
+    if (done) tally.add(job, done);
   };
   const iterator = jobs();
   const worker = async () => {
@@ -1596,16 +1886,7 @@ The run stays running with the outputs it has (${url}). To finish it: ${resume}`
     e.runUrl = url;
     throw e;
   }
-  problems.sort((a, b) => a.caseKey === b.caseKey ? a.trial - b.trial : a.caseKey < b.caseKey ? -1 : 1);
-  const result = {
-    url,
-    workspace,
-    dataset,
-    scorers,
-    counts,
-    problems: problems.map((p) => `${p.caseKey}/${p.trial}: ${p.text}`),
-    interrupted
-  };
+  const result = { url, workspace, dataset, scorers, counts, problems: tally.problems(), interrupted };
   if (interrupted) {
     log(`interrupted: the run stays running with the outputs it has. To finish it: ${resume}`);
     return { ...result, run };
@@ -2106,77 +2387,6 @@ async function readPolicy(cwd, env) {
   }
 }
 
-// ../../packages/eval-core/src/terminal.ts
-var UNSAFE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
-var hex4 = (unit) => unit.toString(16).padStart(4, "0");
-function terminalText(text) {
-  return text.replace(UNSAFE, (c) => {
-    const cp = c.codePointAt(0) ?? 0;
-    return cp > 65535 ? `\\u{${cp.toString(16)}}` : `\\u${hex4(cp)}`;
-  });
-}
-function terminalLines(text) {
-  return text.split("\n").map(terminalText).join("\n");
-}
-
-// ../../packages/eval-core/src/words.ts
-var signed = (n) => n === null || n === void 0 ? "\u2013" : `${n > 0 ? "+" : n < 0 ? "\u2212" : ""}${fmt(Math.abs(n))}`;
-function fmt(n) {
-  if (n === 0) return "0";
-  if (Math.abs(n) >= 1e3) return n.toFixed(0);
-  return String(Number(n.toPrecision(3)));
-}
-var interval = (v) => v.low === null ? "\u2013" : `[${signed(v.low)}, ${signed(v.high)}]`;
-var describeVerdict = (v) => `mean change ${signed(v.mean)}, 95% interval ${interval(v)} over ${v.n} cases, sign test p ${fmt(v.signTest.p)}`;
-function directionWords(m) {
-  const lower = m.direction === "lower_is_better";
-  if (m.directionSource === void 0) return lower ? " (lower is better)" : "";
-  const words = lower ? " (lower is better)" : " (higher is better)";
-  return m.directionSource === "name" ? `${words} (guessed)` : words;
-}
-var metricKind = (m) => m.informational === true ? "informational" : m.directionSource === "unset" ? "unset" : "judged";
-var shellWord = (word) => /^[A-Za-z0-9_./:@%+,-][A-Za-z0-9_./:@%+=,-]*$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
-function setMetricCommand(project) {
-  const p = project === void 0 ? "<project>" : shellWord(project);
-  return project?.startsWith("-") === true ? `formyl projects set-metric --direction higher|lower|informational -- ${p} <name>` : `formyl projects set-metric ${p} <name> --direction higher|lower|informational`;
-}
-function verdictWord(v) {
-  if (!v) return "not compared";
-  if (v.kind === "within_noise") return "within noise";
-  if (v.kind === "too_few") return `too few (<${MIN_CASES})`;
-  return v.kind;
-}
-function trialsOf(comparison, candidate) {
-  const c = candidate ?? comparison.candidates[0];
-  return { baseline: comparison.baseline.trials, candidate: c?.run.trials ?? comparison.baseline.trials };
-}
-function trialsText(t) {
-  const a = (n) => `${n} trial${n === 1 ? "" : "s"} a case`;
-  return t.baseline === t.candidate ? a(t.baseline) : `${a(t.baseline)} in the baseline, ${t.candidate} in this run`;
-}
-function noiseCheck(v) {
-  if (v?.kind !== "within_noise") return null;
-  const interval2 = v.noiseBecause?.includes("interval") === true;
-  const sign = v.noiseBecause?.includes("sign_test") === true;
-  return interval2 && sign ? "both checks" : interval2 ? "interval" : sign ? "sign test" : null;
-}
-function describeNoise(v, trials) {
-  const check = noiseCheck(v);
-  if (check === null) return describeVerdict(v);
-  const { positive, negative, zero, p } = v.signTest;
-  const tail = trials === void 0 ? "" : `, ${trialsText(trials)}`;
-  if (positive === 0 && negative === 0) return `no case changed; ${v.n} cases${tail}`;
-  const counts = `${positive} rose, ${negative} fell${zero > 0 ? `, ${zero} same` : ""}, p ${fmt(p)}`;
-  const range = `the 95% interval ${interval(v)}`;
-  const why = check === "interval" ? `${range} includes zero, though the sign test finds a shift (${counts})` : check === "sign test" ? `${range} excludes zero, but the sign test doesn't agree (${counts})` : `${range} includes zero, and the sign test finds no clear shift (${counts})`;
-  return `${why}; mean change ${signed(v.mean)} over ${v.n} cases${tail}`;
-}
-function verdictCell(v) {
-  const check = noiseCheck(v);
-  return check === null ? verdictWord(v) : `${verdictWord(v)} (${check})`;
-}
-var NOISE_FOOTNOTE = "Within noise names the check that held it back: the interval (it includes zero), the sign test (it doesn't agree), or both.";
-
 // ../../packages/eval-core/src/compare.ts
 async function findBranchBaseline(api, q) {
   const { runs } = await api.listRuns({
@@ -2204,7 +2414,7 @@ function scoringShortfall(scorer, ok, scores) {
   return scored >= ok ? null : `${scorer.name} ${scored} of ${ok}`;
 }
 var scoresWaitingMessage = (short) => `waiting for formyl to score the run (${short.join(", ")})`;
-var scoresTimeoutMessage = (timeoutMs, short, option = "--scores-timeout") => `formyl's scores of this run are not all in after ${timeoutMs / 1e3} s (${short.join(", ")}): not comparing without them. Compare later with formyl comparisons get, or raise ${option}.`;
+var scoresTimeoutMessage = (timeoutMs, short, option = "--scores-timeout", subject = "this run") => `formyl's scores of ${subject} are not all in after ${timeoutMs / 1e3} s (${short.join(", ")}): not comparing without them. Compare later with formyl comparisons get, or raise ${option}.`;
 async function waitForScores(api, q, log) {
   const waited = q.scorers.filter((s) => SCORED_BY_FORMYL.has(s.kind));
   if (waited.length === 0) return;
@@ -2228,7 +2438,8 @@ async function waitForScores(api, q, log) {
       if (shortfall) short.push(shortfall);
     }
     if (short.length === 0) return;
-    if (Date.now() >= deadline) throw new FormylError(scoresTimeoutMessage(q.timeoutMs, short, q.timeoutName));
+    if (Date.now() >= deadline)
+      throw new FormylError(scoresTimeoutMessage(q.timeoutMs, short, q.timeoutName, q.subject));
     if (!logged) log(scoresWaitingMessage(short));
     logged = true;
     await api.pause(SCORES_POLL_MS, q.signal);
@@ -2290,7 +2501,7 @@ async function fetchComparison(api, q, log) {
       if (plan.refusal) throw new ApiError(`comparing with the baseline: ${terminalText(plan.refusal)}`, 422, body);
     }
     const what = narrowed.length > 0 ? "comparing with the baseline, narrowed" : "comparing with the baseline";
-    throw new ApiError(describeRefusal(what, 422, r.body), 422, r.body);
+    throw new ApiError(describeNotComparable(what, r.body) ?? describeRefusal(what, 422, r.body), 422, r.body);
   }
 }
 var ESTIMATE_TIMEOUT_MS = 1e4;
@@ -2428,6 +2639,73 @@ function gate(c, named2, opts = {}) {
     });
   return { failed: reasons.length > 0, reasons, notes, failures };
 }
+function readRun(r) {
+  const x = r;
+  const d = x?.dataset;
+  if (typeof x?.id !== "string" || typeof x.name !== "string" || !d) return null;
+  if (typeof d.id !== "string" || typeof d.name !== "string" || typeof d.version !== "number") return null;
+  return { id: x.id, name: x.name, dataset: { id: d.id, name: d.name, version: d.version } };
+}
+async function findNearby(api, q) {
+  const nearby = { otherVersion: null, newest: null, running: null };
+  const apart = async (part) => {
+    try {
+      await part();
+    } catch (e) {
+      if (!(e instanceof FormylError) || e instanceof Interrupted || e instanceof UsageError) throw e;
+    }
+  };
+  const isCount = (n) => typeof n === "number" && Number.isInteger(n);
+  await apart(async () => {
+    const onBranch = await api.listRuns({
+      project: q.project,
+      dataset: q.dataset.id,
+      branch: q.branch,
+      status: "finished",
+      limit: 2
+    });
+    const other = onBranch.runs.map(readRun).find(
+      (r) => r !== null && r.id !== q.exclude && r.dataset.id === q.dataset.id && r.dataset.version !== q.dataset.version
+    );
+    if (!other) return;
+    const { datasets } = await api.listDatasets(q.project);
+    const found = datasets.find((d) => d.id === q.dataset.id);
+    const theirs = found?.versions.find((v) => v.number === other.dataset.version);
+    const ours = found?.versions.find((v) => v.number === q.dataset.version);
+    if (found && theirs && ours && isCount(theirs.caseCount) && isCount(ours.caseCount)) {
+      nearby.otherVersion = {
+        runName: other.name,
+        name: other.dataset.name,
+        version: other.dataset.version,
+        caseCount: theirs.caseCount
+      };
+      nearby.running = { id: found.id, name: found.name, version: ours.number, caseCount: ours.caseCount };
+    }
+  });
+  await apart(async () => {
+    const ofThis = await api.listRuns({
+      project: q.project,
+      dataset: q.dataset.id,
+      version: q.dataset.version,
+      status: "finished",
+      limit: 2
+    });
+    const newest = ofThis.runs.map(readRun).find(
+      (r) => r !== null && r.id !== q.exclude && r.dataset.id === q.dataset.id && r.dataset.version === q.dataset.version
+    );
+    if (newest) nearby.newest = { id: newest.id, name: newest.name };
+  });
+  return nearby;
+}
+function otherVersionSentence(o, running) {
+  const t = terminalText;
+  const counts = o.caseCount === running.caseCount ? `with ${casesOf(o.caseCount)} too` : `with ${casesOf(o.caseCount)}, not ${running.caseCount === 1 ? casesOf(1) : running.caseCount}`;
+  return `Its newest finished run there, ${t(o.runName)}, is of ${t(o.name)}@${o.version} ${counts}, and runs of different versions can't be compared.`;
+}
+function actionNoBaselineAdvice(running, branch) {
+  const t = terminalText;
+  return `Run the eval on pushes to ${t(branch)} to make a baseline of ${t(running.name)}@${running.version}, or use baseline: rerun.`;
+}
 var todayUtc = (now = Date.now()) => new Date(now).toISOString().slice(0, 10);
 async function compareWithBaseline(api, q, log) {
   let info;
@@ -2446,7 +2724,8 @@ async function compareWithBaseline(api, q, log) {
     if (!found)
       return {
         found: false,
-        none: `no baseline: ${q.dataset.name}@${q.dataset.version} has no finished run on ${branch} (the default branch, from ${from})`
+        none: `no baseline: ${q.dataset.name}@${q.dataset.version} has no finished run on ${branch} (the default branch, from ${from})`,
+        nearby: await findNearby(api, { project: q.project, dataset: q.dataset, branch, exclude: q.runId })
       };
     info = { id: found.id, branch, from };
   }
@@ -2462,6 +2741,19 @@ async function compareWithBaseline(api, q, log) {
     },
     log
   );
+  if (q.waitAlso)
+    await waitForScores(
+      api,
+      {
+        runId: q.waitAlso.runId,
+        scorers: q.waitAlso.scorers,
+        timeoutMs: q.scoresTimeoutMs,
+        subject: `the baseline run ${q.waitAlso.runId}`,
+        ...q.scoresTimeoutName ? { timeoutName: q.scoresTimeoutName } : {},
+        ...signal ? { signal } : {}
+      },
+      log
+    );
   const policy = q.policy ?? null;
   const limited = limitedNames(policy instanceof PolicyError ? null : policy);
   const judged2 = [...q.named];
@@ -2567,13 +2859,6 @@ function judgeLimits(c, limits) {
     const v = m?.presentIn === "both" ? unset ? null : m.verdict : void 0;
     return judged({ metric: l.metric }, limit, direction, false, v, unset);
   });
-}
-function digitsOf(x, points, digits) {
-  const a = Math.abs(x);
-  if (points) return a.toFixed(digits);
-  if (a === 0) return "0";
-  if (a >= 10 ** digits) return a.toFixed(0);
-  return String(Number(a.toPrecision(digits)));
 }
 var withSign = (x, text) => Number(text) === 0 ? text : `${x > 0 ? "+" : "\u2212"}${text}`;
 function boundText(bound, edge, points) {
@@ -2956,7 +3241,7 @@ function acceptanceOf(d, q) {
     by,
     failures.map((f) => ({ target: f.target, kind: f.kind }))
   ];
-  const idempotencyKey = createHash2("sha256").update(JSON.stringify(keyed), "utf8").digest("hex");
+  const idempotencyKey = createHash3("sha256").update(JSON.stringify(keyed), "utf8").digest("hex");
   return { body, idempotencyKey };
 }
 
@@ -3194,6 +3479,8 @@ function explainComparison(c, named2, decision, opts = {}) {
     evidence.push(
       limited ? `No scorer is ${names.named}: only agent_error_rate and what ${POLICY_FILE} limits can fail the check.` : `No scorer is ${names.named}: only agent_error_rate can fail the check.`
     );
+  const skewing = (c.environmentDiffers ?? []).filter((d) => d.warns).map((d) => cut40(d.key));
+  if (skewing.length > 0) evidence.push(`settings differ: ${skewing.join(", ")}`);
   const gaps = [];
   const oneRun = c.cases.onlyBaseline + c.cases.onlyCandidate;
   if (oneRun > 0)
@@ -3206,6 +3493,7 @@ function explainComparison(c, named2, decision, opts = {}) {
       `The agent failed on ${count2(c.agentErrors.baseline, "trial")} in the baseline and ${c.agentErrors.candidate} in this run: failed trials have no scores, and count in agent_error_rate.`
     );
   if (c.unfinished) gaps.push("A run is unfinished: only the cases both runs have are compared.");
+  gaps.push(...orderLines(c));
   return {
     outcome: outcome2,
     label: OUTCOME_LABELS[outcome2],
@@ -3236,7 +3524,7 @@ function explainNoBaseline(none, decision, opts = {}) {
     compared: false,
     colour: decision.colour,
     failed: decision.colour === "red",
-    headline: `${what}: nothing to compare against, so nothing was compared.`,
+    headline: [`${what}: nothing to compare against, so nothing was compared.`, ...opts.besides ?? []].join(" "),
     why: decisionWhy(
       decision,
       why,
@@ -3265,6 +3553,226 @@ function explainSkipped(headline, why) {
   };
 }
 var failsCheck = (d) => d !== null && d.colour === "red" && (d.why === "policy_error" || d.failures.some((f) => f.kind !== "unsent"));
+
+// ../../packages/eval-core/src/paired.ts
+import { rm as rm2 } from "node:fs/promises";
+var ROLES = ["baseline", "candidate"];
+async function runPairedEvaluation(input2, deps) {
+  if (input2.resume) throw new UsageError(PAIR_RESUME_MESSAGE);
+  const { api, log } = deps;
+  const { project } = input2;
+  if (!input2.dataset) throw new UsageError("--dataset is required");
+  const { dataset, scorers } = await newRunParts(api, project, input2.dataset, input2.scorers, deps.checkScorers);
+  const runPair = (deps.newPair ?? newRunPair)();
+  const recordOf = (role) => ({
+    id: runPair.id,
+    role,
+    rule: RUN_PAIR_RULE,
+    seed: runPair.seed
+  });
+  const environment = await environmentRecord(input2, deps);
+  const metadata = {
+    baseline: withEnvironment(withRunPair(input2.metadata, recordOf("baseline")), environment),
+    candidate: withEnvironment(withRunPair(input2.metadata, recordOf("candidate")), environment)
+  };
+  const name = input2.name ?? defaultRunName(deps.git, /* @__PURE__ */ new Date());
+  const trials = input2.trials ?? 1;
+  const make = (role, runName2, git3) => api.createRun({
+    project,
+    dataset: dataset.id,
+    version: dataset.version,
+    name: runName2,
+    trials,
+    scorers: scorers.map((s) => s.id),
+    metadata: metadata[role],
+    ...input2.promptVersion ? { promptVersion: input2.promptVersion } : {},
+    git: git3,
+    source: deps.source
+  });
+  const baselineRun = await make(
+    "baseline",
+    input2.against.name ?? `${name}-baseline`,
+    input2.against.git ?? { commit: deps.git.commit, branch: null }
+  );
+  let order;
+  let candidateRun;
+  try {
+    const keys = [];
+    for await (const c of paged(
+      (cursor) => api.listCases(dataset.id, dataset.version, cursor),
+      (a) => a.cases
+    ))
+      keys.push(c.key);
+    order = alternateOrder(runPair.seed, keys);
+    candidateRun = await make("candidate", name, deps.git);
+  } catch (e) {
+    await api.finishRun(baselineRun.id, "failed").catch(() => void 0);
+    if (e instanceof Error)
+      e.message += `
+The pair's baseline run ${baselineRun.id} is marked failed: start a new pair.`;
+    throw e;
+  }
+  const runs = { baseline: baselineRun, candidate: candidateRun };
+  const workspace = deps.workspace === void 0 ? await api.workspacePublicId() : deps.workspace;
+  const urls = {
+    baseline: runUrl(deps.consoleUrl, project, runs.baseline.id, workspace),
+    candidate: runUrl(deps.consoleUrl, project, runs.candidate.id, workspace)
+  };
+  const total = dataset.caseCount * trials;
+  for (const role of ROLES)
+    log(`${role} run ${runs[role].name} (${runs[role].id}) of ${dataset.name}@${dataset.version}: ${urls[role]}`);
+  const ab = [...order.values()].filter((o) => o === "AB").length;
+  log(`pair ${runPair.id}: ${ab} cases run the baseline first, ${order.size - ab} the candidate first`);
+  const both = `baseline ${runs.baseline.id} (${urls.baseline}) and candidate ${runs.candidate.id} (${urls.candidate}). A pair can't be resumed yet: start a new pair.`;
+  const withUrl = async (url, p) => {
+    try {
+      return await p;
+    } catch (e) {
+      if (e instanceof FormylError) e.runUrl ??= url;
+      throw e;
+    }
+  };
+  const controller2 = new AbortController();
+  const stopAll = () => controller2.abort();
+  deps.signal?.addEventListener("abort", stopAll, { once: true });
+  let fatal;
+  const journals = {
+    baseline: journalPath(deps.cwd, runs.baseline.id),
+    candidate: journalPath(deps.cwd, runs.candidate.id)
+  };
+  const batchers = Object.fromEntries(
+    ROLES.map((role) => [
+      role,
+      createBatcher(
+        api,
+        runs[role].id,
+        deps.batch ?? DEFAULT_BATCH,
+        (e) => {
+          fatal ??= e;
+          controller2.abort();
+        },
+        { path: journals[role], warn: log }
+      )
+    ])
+  );
+  const tallies = {
+    baseline: createTally(log, total, 0, batchers.baseline, "baseline: "),
+    candidate: createTally(log, total, 0, batchers.candidate, "candidate: ")
+  };
+  deps.onStart?.();
+  async function* pairCases() {
+    async function* reserved(group) {
+      const pairs = group.flatMap((c) => Array.from({ length: trials }, (_, i) => ({ caseKey: c.key, trial: i + 1 })));
+      const ids = { baseline: await reserveOutputs(api, runs.baseline.id, pairs), candidate: [] };
+      ids.candidate = await reserveOutputs(api, runs.candidate.id, pairs);
+      for (const [n, c] of group.entries()) {
+        const jobsOf = (role) => Array.from({ length: trials }, (_, i) => ({
+          caseKey: c.key,
+          trial: i + 1,
+          input: c.input,
+          expected: c.expected,
+          metadata: c.metadata,
+          outputId: ids[role][n * trials + i]
+        }));
+        yield {
+          caseKey: c.key,
+          order: order.get(c.key),
+          jobs: { baseline: jobsOf("baseline"), candidate: jobsOf("candidate") }
+        };
+      }
+    }
+    let seen = 0;
+    for (let cursor = null, first = true; first || cursor; first = false) {
+      const page = await api.listCases(dataset.id, dataset.version, cursor);
+      cursor = page.nextCursor;
+      let group = [];
+      for (const c of page.cases) {
+        if (!order.has(c.key))
+          throw new FormylError(
+            `case ${c.key} was added to ${dataset.name}@${dataset.version} after the pair was ordered`
+          );
+        seen++;
+        if ((group.length + 1) * trials > RESERVE_LIMIT) {
+          yield* reserved(group);
+          group = [];
+        }
+        group.push({ key: c.key, input: c.input, expected: c.expected ?? null, metadata: c.metadata ?? {} });
+      }
+      if (group.length > 0) yield* reserved(group);
+    }
+    if (seen !== order.size)
+      throw new FormylError(`${dataset.name}@${dataset.version} lost cases after the pair was ordered`);
+  }
+  const stopped = () => controller2.signal.aborted || fatal !== void 0;
+  const runCase = async (c) => {
+    const [first, second] = c.order === "AB" ? ROLES : ["candidate", "baseline"];
+    for (let t = 0; t < trials; t++)
+      for (const role of [first, second]) {
+        if (stopped()) return;
+        const job = c.jobs[role][t];
+        const done = await deps.execute(job, { run: runs[role], scorers, signal: controller2.signal, role });
+        if (done) tallies[role].add(job, done);
+      }
+  };
+  const iterator = pairCases();
+  const worker = async () => {
+    while (!stopped()) {
+      let next;
+      try {
+        next = await iterator.next();
+      } catch (e) {
+        fatal ??= e;
+        return;
+      }
+      if (next.done) return;
+      await runCase(next.value);
+    }
+  };
+  await Promise.all(Array.from({ length: input2.concurrency }, worker));
+  deps.signal?.removeEventListener("abort", stopAll);
+  const interrupted = deps.signal?.aborted === true;
+  for (const role of ROLES)
+    try {
+      await batchers[role].drain();
+    } catch (e) {
+      fatal ??= e;
+    }
+  if (fatal) {
+    const e = new FormylError(`${fatal.message}
+Both runs stay running with the outputs they have: ${both}`);
+    e.runUrl = urls.candidate;
+    throw e;
+  }
+  const resultOf = (role, run) => ({
+    run,
+    url: urls[role],
+    workspace,
+    dataset,
+    scorers,
+    counts: tallies[role].counts,
+    problems: tallies[role].problems(),
+    interrupted
+  });
+  if (interrupted) {
+    log(`interrupted: both runs stay running with the outputs they have: ${both}`);
+    return {
+      baseline: resultOf("baseline", runs.baseline),
+      candidate: resultOf("candidate", runs.candidate),
+      pair: runPair.id
+    };
+  }
+  await deps.beforeFinish?.();
+  const finished = {
+    baseline: await withUrl(urls.baseline, api.finishRun(runs.baseline.id, "finished")),
+    candidate: await withUrl(urls.candidate, api.finishRun(runs.candidate.id, "finished"))
+  };
+  for (const role of ROLES) await rm2(journals[role], { force: true });
+  return {
+    baseline: resultOf("baseline", finished.baseline),
+    candidate: resultOf("candidate", finished.candidate),
+    pair: runPair.id
+  };
+}
 
 // ../cli/src/files.ts
 import { readFile as readFile3, stat } from "node:fs/promises";
@@ -3507,8 +4015,9 @@ ${stderr}` : head;
 async function runEval(input2, deps) {
   if (input2.concurrency < 1) throw new UsageError("--concurrency must be at least 1");
   await checkCommand(input2.command, deps.env, deps.cwd);
-  const { command, timeoutMs, ...engineInput } = input2;
-  return runEvaluation(engineInput, {
+  const { command, timeoutMs, against, ...engineInput } = input2;
+  if (against) await checkCommand(against.command, deps.env, against.cwd ?? deps.cwd);
+  const base = {
     api: deps.api,
     cwd: deps.cwd,
     git: deps.git,
@@ -3519,54 +4028,79 @@ async function runEval(input2, deps) {
     log: deps.log,
     ...deps.signal ? { signal: deps.signal } : {},
     ...deps.batch ? { batch: deps.batch } : {},
-    source: /^(true|1)$/i.test(deps.env.CI ?? "") ? "ci" : "cli",
+    // A pair can't be resumed; the hint is for the run on its own.
     resumeHint: (runId) => `formyl eval --project ${input2.project} --resume ${runId} -- ${command.join(" ")}`,
+    source: /^(true|1)$/i.test(deps.env.CI ?? "") ? "ci" : "cli",
     onStart: () => {
       const bad = badResourceAttributes(deps.env.OTEL_RESOURCE_ATTRIBUTES);
       if (bad.length > 0)
         deps.log(
           `OTEL_RESOURCE_ATTRIBUTES: leaving out ${bad.join(", ")}: an OpenTelemetry SDK would drop the whole list, formyl's link with it`
         );
-    },
-    execute: async (job, { run, scorers, signal }) => {
-      const dir = await mkdtemp(join3(tmpdir(), "formyl-"));
-      try {
-        const metricsFile = join3(dir, "metrics.json");
-        const scoresFile = join3(dir, "scores.json");
-        const env = {
-          ...deps.env,
-          FORMYL_RUN: run.id,
-          FORMYL_OUTPUT: job.outputId,
-          FORMYL_CASE_KEY: job.caseKey,
-          FORMYL_TRIAL: String(job.trial),
-          FORMYL_METRICS_FILE: metricsFile,
-          FORMYL_SCORES_FILE: scoresFile,
-          OTEL_RESOURCE_ATTRIBUTES: resourceAttributes(deps.env.OTEL_RESOURCE_ATTRIBUTES, {
-            run: run.id,
-            output: job.outputId,
-            caseKey: job.caseKey
-          })
-        };
-        const r = await runCommand(command, { input: job.input, env, cwd: deps.cwd, timeoutMs, signal });
-        if (r.interrupted) return null;
-        const m = await readMetrics(metricsFile);
-        const s = await readScores(scoresFile, scorers);
-        return {
-          output: outputOf(job, r, m.metrics, timeoutMs),
-          scores: s.scores,
-          problems: [...m.problems, ...s.problems]
-        };
-      } finally {
-        await rm2(dir, { recursive: true, force: true });
-      }
     }
+  };
+  const execute = async (job, {
+    run,
+    scorers,
+    signal,
+    role
+  }) => {
+    const baseline = role === "baseline" && against !== void 0;
+    const dir = await mkdtemp(join3(tmpdir(), "formyl-"));
+    try {
+      const metricsFile = join3(dir, "metrics.json");
+      const scoresFile = join3(dir, "scores.json");
+      const env = {
+        ...deps.env,
+        FORMYL_RUN: run.id,
+        FORMYL_OUTPUT: job.outputId,
+        FORMYL_CASE_KEY: job.caseKey,
+        FORMYL_TRIAL: String(job.trial),
+        FORMYL_METRICS_FILE: metricsFile,
+        FORMYL_SCORES_FILE: scoresFile,
+        OTEL_RESOURCE_ATTRIBUTES: resourceAttributes(deps.env.OTEL_RESOURCE_ATTRIBUTES, {
+          run: run.id,
+          output: job.outputId,
+          caseKey: job.caseKey
+        })
+      };
+      const r = await runCommand(baseline && against ? against.command : command, {
+        input: job.input,
+        env,
+        cwd: baseline && against ? against.cwd ?? deps.cwd : deps.cwd,
+        timeoutMs,
+        signal
+      });
+      if (r.interrupted) return null;
+      const m = await readMetrics(metricsFile);
+      const s = await readScores(scoresFile, scorers);
+      return {
+        output: outputOf(job, r, m.metrics, timeoutMs),
+        scores: s.scores,
+        problems: [...m.problems, ...s.problems]
+      };
+    } finally {
+      await rm3(dir, { recursive: true, force: true });
+    }
+  };
+  if (against)
+    return runPairedEvaluation(
+      {
+        ...engineInput,
+        against: { ...against.name ? { name: against.name } : {}, ...against.git ? { git: against.git } : {} }
+      },
+      { ...base, execute }
+    );
+  return runEvaluation(engineInput, {
+    ...base,
+    execute
   });
 }
 
 // src/action.ts
 import { execFile as execFile3, spawn as spawn2 } from "node:child_process";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { mkdtemp as mkdtemp2, rm as rm3 } from "node:fs/promises";
+import { mkdtemp as mkdtemp2, rm as rm4 } from "node:fs/promises";
 import { tmpdir as tmpdir2 } from "node:os";
 import { join as join4 } from "node:path";
 
@@ -4068,7 +4602,7 @@ var pairMarker = (p) => `${PAIR_START}${encodeURIComponent(
     mac: p.mac
   })
 )}${PAIR_END}`;
-var UUID2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var UUID3 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function readPair(body) {
   const line = body.split("\n")[1] ?? "";
   if (!line.startsWith(PAIR_START) || !line.endsWith(PAIR_END)) return null;
@@ -4082,8 +4616,8 @@ function readPair(body) {
   }
   const { head, baseline, candidate, unsent, baselineLabel, mac } = p;
   if (typeof head !== "string" || !/^[0-9a-f]{40}$/.test(head)) return null;
-  if (baseline !== null && (typeof baseline !== "string" || !UUID2.test(baseline))) return null;
-  if (typeof candidate !== "string" || !UUID2.test(candidate)) return null;
+  if (baseline !== null && (typeof baseline !== "string" || !UUID3.test(baseline))) return null;
+  if (typeof candidate !== "string" || !UUID3.test(candidate)) return null;
   if (typeof unsent !== "number" || !Number.isSafeInteger(unsent) || unsent < 0) return null;
   if (baselineLabel !== null && typeof baselineLabel !== "string") return null;
   if (typeof mac !== "string" || !/^[0-9a-f]{64}$/.test(mac)) return null;
@@ -4170,7 +4704,12 @@ function render(r, limits, fit) {
     out.push(
       `${c.cases.matched} cases matched, ${c.cases.onlyBaseline} only in the baseline, ${c.cases.onlyCandidate} only in this run; ${trialsText(trialsOf(r.compared.comparison, c))}. Agent errors: ${c.agentErrors.baseline} in the baseline, ${c.agentErrors.candidate} in this run.`
     );
+    if (c.orderControlled === false) out.push(UNPAIRED_NOTE);
     if (c.unfinished) out.push("Unfinished: a run lacks some outputs, so this compares only the cases both have.");
+    for (const f of r.compared.comparison.baseline.flags ?? []) out.push(`Baseline: ${md(f.message)}`);
+    for (const f of c.run.flags ?? []) out.push(`Candidate: ${md(f.message)}`);
+    const settings = comparisonSettingsLine(r.compared.comparison, c, md);
+    if (settings !== null) out.push(settings);
     if (r.compared.narrowed.length > 0)
       out.push(`Narrowed to fit formyl's limits: ${md(r.compared.narrowed.join("; "))}.`);
     out.push("", ...table(c, r.compared.named, r.compared.limited, limits.rows), "");
@@ -4179,6 +4718,7 @@ function render(r, limits, fit) {
         `${md(s.scorer.name)} (labels, baseline \u2192 this run): ${Object.entries(s.labels ?? {}).map(([label, [inBase, inThis]]) => `${md(label)} ${inBase} \u2192 ${inThis}`).join(", ")}`,
         ""
       );
+    out.push(...totals(c.metrics));
   }
   const notes = r.notes.slice(0, limits.notes);
   if (notes.length > 0) {
@@ -4203,6 +4743,15 @@ function render(r, limits, fit) {
   if (acceptable(r)) out.push("", r.labelMissing ? CREATE_LABEL_LINE : ACCEPT_LINE);
   return `${out.join("\n").trimEnd()}
 `;
+}
+function totals(metrics) {
+  const lines = metrics.flatMap((m) => {
+    const line = totalLine(m);
+    if (line === null) return [];
+    const note = m.pooled ? fewCasesNote(m.pooled) : null;
+    return [`- ${md(line.trimStart())}`, ...note === null ? [] : [`  - ${md(note)}`]];
+  });
+  return lines.length === 0 ? [] : [TOTALS_HEADING, ...lines, ""];
 }
 var acceptable = (r) => r.status === "failed" && !!r.decision && r.decision.why !== "policy_error";
 function titleOutcome(e, r) {
@@ -4382,10 +4931,10 @@ function statusFor(check, targetUrl) {
 }
 
 // src/version.ts
-var VERSION2 = "0.4.0";
+var VERSION2 = "0.5.0";
 
 // src/workflow.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 import { appendFileSync } from "node:fs";
 var escapeData = (text) => text.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 function createWorkflow(env, write) {
@@ -4410,7 +4959,7 @@ function createWorkflow(env, write) {
      */
     output: (name, value) => {
       if (!env.GITHUB_OUTPUT) return;
-      const delimiter2 = `ghadelimiter_${randomUUID2()}`;
+      const delimiter2 = `ghadelimiter_${randomUUID3()}`;
       appendFileSync(env.GITHUB_OUTPUT, `${name}<<${delimiter2}
 ${value}
 ${delimiter2}
@@ -4671,8 +5220,11 @@ async function evaluate(ctx) {
   const git3 = { commit: checkedOut.commit, branch: recordedBranch(checkedOut.branch, event) };
   const head = event.pr?.headSha || checkedOut.commit;
   if (head) report.head = head;
-  const result = await runEval(
-    {
+  const base = inputs.baseline === "rerun" && event.pr ? await prepareBase(ctx, event.pr) : null;
+  let paired = null;
+  let result;
+  try {
+    const input2 = {
       project: inputs.project,
       dataset: inputs.dataset,
       trials: inputs.trials,
@@ -4681,8 +5233,8 @@ async function evaluate(ctx) {
       concurrency: inputs.concurrency,
       timeoutMs: inputs.timeoutMs,
       command
-    },
-    {
+    };
+    const deps = {
       api,
       env,
       cwd: io.cwd,
@@ -4691,8 +5243,26 @@ async function evaluate(ctx) {
       client: { name: "action", version: VERSION2 },
       log: wf.log,
       ...signal ? { signal } : {}
-    }
-  );
+    };
+    if (base) {
+      wf.log(`running the base commit ${base.sha.slice(0, 7)} and the change interleaved`);
+      paired = await runEval(
+        {
+          ...input2,
+          against: {
+            command,
+            cwd: base.tree,
+            git: { commit: base.sha, branch: null },
+            name: `base-${base.sha.slice(0, 7)}`
+          }
+        },
+        deps
+      );
+      result = paired.candidate;
+    } else result = await runEval(input2, deps);
+  } finally {
+    await base?.remove();
+  }
   report.run = { name: result.run.name, url: result.url };
   report.dataset = `${result.dataset.name}@${result.dataset.version}`;
   wf.output("run-id", result.run.id);
@@ -4701,6 +5271,17 @@ async function evaluate(ctx) {
   for (const p of result.problems.slice(0, PROBLEMS_SHOWN)) wf.log(`left out: ${p}`);
   if (result.problems.length > PROBLEMS_SHOWN)
     wf.log(`left out: ${result.problems.length - PROBLEMS_SHOWN} more values`);
+  if (paired) {
+    wf.log(`base run ${paired.baseline.run.name}: ${paired.baseline.url}`);
+    if (paired.baseline.problems.length > 0)
+      wf.log(
+        `base run: ${paired.baseline.problems.length} values the command wrote could not be sent (they count as missing)`
+      );
+    if (result.interrupted || paired.baseline.interrupted)
+      throw new Interrupted(
+        `interrupted: the pair's runs ${result.url} and ${paired.baseline.url} stay running; a pair can't be resumed yet`
+      );
+  }
   if (result.interrupted)
     throw new Interrupted(
       `interrupted: the run stays running with the outputs it has (${result.url}). Finish it with formyl eval --project ${inputs.project} --resume ${result.run.id} -- bash -c '<command>'`
@@ -4718,6 +5299,7 @@ async function evaluate(ctx) {
       scorers: result.scorers,
       named: inputs.scorers,
       baseline,
+      ...paired ? { waitAlso: { runId: paired.baseline.run.id, scorers: paired.baseline.scorers } } : {},
       ...baseRef ? { baselineBranch: baseRef } : {},
       cwd: io.cwd,
       env: io.env,
@@ -4736,20 +5318,24 @@ async function evaluate(ctx) {
   );
   let compared;
   let baselineLabel;
+  let besides = [];
   if (inputs.baseline === "rerun") {
     if (!event.pr)
       compared = {
         found: false,
-        none: `no baseline: baseline rerun runs a pull request's base commit, and this ${event.name || "job"} has no pull request`
+        none: `no baseline: baseline rerun runs a pull request's base commit, and this ${event.name || "job"} has no pull request`,
+        nearby: EMPTY_NEARBY
       };
-    else {
-      const base = await rerunBase(ctx, result, event.pr, command);
+    else if (paired && base) {
       baselineLabel = `base of #${event.pr.number} (${base.sha.slice(0, 7)})`;
-      compared = await compare({ kind: "run", id: base.runId });
-    }
+      compared = await compare({ kind: "run", id: paired.baseline.run.id });
+    } else throw new FormylError("baseline rerun: the base commit was not run");
   } else {
     compared = await compare({ kind: "default-branch" });
-    if (!compared.found && baseRef) compared = { found: false, none: noBaselineOn(result.dataset, baseRef) };
+    if (!compared.found) {
+      if (baseRef) compared = { ...compared, none: noBaselineOn(result.dataset, baseRef) };
+      besides = noBaselineBesides(compared.nearby, result.dataset, baseRef);
+    }
   }
   return judge(ctx, {
     run: { id: result.run.id, dataset: result.dataset, workspace: result.workspace },
@@ -4758,10 +5344,16 @@ async function evaluate(ctx) {
     changed,
     unsent,
     today,
-    ...baselineLabel ? { baselineLabel } : {}
+    ...baselineLabel ? { baselineLabel } : {},
+    besides
   });
 }
 var noBaselineOn = (dataset, baseRef) => `no baseline: ${dataset.name}@${dataset.version} has no finished run on ${baseRef} (the branch this pull request merges into)`;
+var noBaselineBesides = (nearby, dataset, baseRef) => [
+  ...nearby?.otherVersion && nearby.running ? [otherVersionSentence(nearby.otherVersion, nearby.running)] : [],
+  ...baseRef ? [actionNoBaselineAdvice(dataset, baseRef)] : []
+];
+var EMPTY_NEARBY = { otherVersion: null, newest: null, running: null };
 async function judge(ctx, q) {
   const { wf, inputs, api, report } = ctx;
   const { compared, policy, changed, unsent, today } = q;
@@ -4801,7 +5393,7 @@ async function judge(ctx, q) {
           policyChanged: changed,
           acceptedBy
         });
-        report.explanation = explainNoBaseline(none, d, { names: ACTION_NAMES });
+        report.explanation = explainNoBaseline(none, d, { names: ACTION_NAMES, besides: q.besides ?? [] });
         return fill(d, none, []);
       }
     };
@@ -5095,7 +5687,13 @@ async function onLabel(ctx) {
   const dataset = candidate.dataset;
   const workspace = await api.workspacePublicId();
   const signal = io.signal;
-  const compared = pair.baseline === null ? { found: false, none: noBaselineOn(dataset, pr.baseRef) } : await compareWithBaseline(
+  const nearby = pair.baseline === null && inputs.baseline === "main" ? await findNearby(api, {
+    project: inputs.project,
+    dataset,
+    branch: pr.baseRef,
+    exclude: candidate.id
+  }) : null;
+  const compared = pair.baseline === null ? { found: false, none: noBaselineOn(dataset, pr.baseRef), nearby: nearby ?? EMPTY_NEARBY } : await compareWithBaseline(
     api,
     {
       project: inputs.project,
@@ -5135,7 +5733,8 @@ async function onLabel(ctx) {
     changed,
     unsent: pair.unsent,
     today,
-    ...pair.baselineLabel ? { baselineLabel: pair.baselineLabel } : {}
+    ...pair.baselineLabel ? { baselineLabel: pair.baselineLabel } : {},
+    ...nearby ? { besides: noBaselineBesides(nearby, dataset, pr.baseRef) } : {}
   });
   const required2 = await requiredFor(wf, github, inputs.checkName, pr.baseRef);
   if (required2) report.required = required2;
@@ -5262,42 +5861,13 @@ async function baseCommit(cwd, env, pr) {
   if (parents.length === 2 && parents[1] === pr.headSha && parents[0]) return parents[0];
   return pr.baseSha;
 }
-async function finishedBase(ctx, result, sha) {
-  const { api, inputs } = ctx;
-  const wanted = (await resolveScorers(api, inputs.project, inputs.scorers)).map((s) => s.id).sort();
-  const r = await api.send(
-    "listing the runs",
-    () => api.client.GET("/v1/runs", {
-      params: {
-        query: {
-          project: inputs.project,
-          dataset: result.dataset.id,
-          version: result.dataset.version,
-          status: "finished",
-          limit: 200
-        }
-      }
-    }),
-    { retry: true }
-  );
-  const runs = r.body.runs;
-  const found = runs.find(
-    (run) => run.name === `base-${sha.slice(0, 7)}` && run.git.commit === sha && run.trials === inputs.trials && JSON.stringify([...run.scorers].sort()) === JSON.stringify(wanted)
-  );
-  return found?.id ?? null;
-}
-async function rerunBase(ctx, result, pr, command) {
-  const { io, wf, inputs, api } = ctx;
+async function prepareBase(ctx, pr) {
+  const { io, wf, inputs } = ctx;
   const env = commandEnv(io.env);
   const signal = io.signal;
   const sha = await baseCommit(io.cwd, env, pr);
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new UsageError("baseline rerun: the event names no base commit to run");
   const short = sha.slice(0, 7);
-  const reused = await finishedBase(ctx, result, sha);
-  if (reused) {
-    wf.log(`the base commit ${short} has a finished run already (base-${short}, ${reused}): comparing with it`);
-    return { runId: reused, sha };
-  }
   if (!(await git2(io.cwd, env, ["cat-file", "-e", `${sha}^{commit}`])).ok) {
     wf.log(`fetching the base commit ${short}`);
     const fetched = await git2(io.cwd, env, ["fetch", "--no-tags", "--depth=1", "origin", sha]);
@@ -5310,9 +5880,13 @@ async function rerunBase(ctx, result, pr, command) {
   const tree = join4(dir, "tree");
   const added = await git2(io.cwd, env, ["worktree", "add", "--detach", tree, sha]);
   if (!added.ok) {
-    await rm3(dir, { recursive: true, force: true });
+    await rm4(dir, { recursive: true, force: true });
     throw new FormylError(`baseline rerun: couldn't check out the base commit ${short} (${added.out})`);
   }
+  const remove = async () => {
+    await git2(io.cwd, env, ["worktree", "remove", "--force", tree]);
+    await rm4(dir, { recursive: true, force: true });
+  };
   try {
     if (inputs.baseSetup.trim()) {
       wf.log(`base-setup in the base commit ${short}`);
@@ -5320,52 +5894,11 @@ async function rerunBase(ctx, result, pr, command) {
       if (signal?.aborted) throw new Interrupted("interrupted during base-setup");
       if (code2 !== 0) throw new FormylError(`base-setup exited ${code2} in the base commit ${short}'s work tree`);
     }
-    wf.log(`running the base commit ${short}`);
-    const base = await runEval(
-      {
-        project: inputs.project,
-        dataset: { name: result.dataset.id, version: result.dataset.version },
-        trials: inputs.trials,
-        name: `base-${short}`,
-        scorers: inputs.scorers,
-        concurrency: inputs.concurrency,
-        timeoutMs: inputs.timeoutMs,
-        command
-      },
-      {
-        api,
-        env,
-        cwd: tree,
-        git: { commit: sha, branch: null },
-        consoleUrl: ctx.consoleUrl,
-        // Read once, by the pull request's run.
-        workspace: result.workspace,
-        client: { name: "action", version: VERSION2 },
-        log: wf.log,
-        ...signal ? { signal } : {}
-      }
-    );
-    if (base.interrupted)
-      throw new Interrupted(`interrupted while running the base commit: its run ${base.url} stays running`);
-    wf.log(`base run ${base.run.name}: ${base.url}`);
-    if (base.problems.length > 0)
-      wf.log(`base run: ${base.problems.length} values the command wrote could not be sent (they count as missing)`);
-    await waitForScores(
-      api,
-      {
-        runId: base.run.id,
-        scorers: base.scorers,
-        timeoutMs: inputs.scoresTimeoutMs,
-        timeoutName: "scores-timeout",
-        ...signal ? { signal } : {}
-      },
-      wf.log
-    );
-    return { runId: base.run.id, sha };
-  } finally {
-    await git2(io.cwd, env, ["worktree", "remove", "--force", tree]);
-    await rm3(dir, { recursive: true, force: true });
+  } catch (e) {
+    await remove();
+    throw e;
   }
+  return { sha, tree, remove };
 }
 async function requiredFor(wf, github, check, base) {
   if (!base) return void 0;
