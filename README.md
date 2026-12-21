@@ -145,7 +145,7 @@ the check `formyl / report`:
 | Colour | The status `formyl` (required) | The report `formyl / report` | Merge | When |
 | --- | --- | --- | --- | --- |
 | Green | `success` | `success` | allowed | every limit proven, no regression, nothing formyl couldn't judge; or no limits set and the gate passes |
-| Gray | `success`, its description starting `Gray:` | `neutral` | allowed | merge allowed, **not proven**: no baseline to compare against ("Limits not tested"); accepted by the label ("Accepted by @login, not proven"); passed by an exception in the policy file; or a failure let pass by the policy file's `mode: warn` |
+| Gray | `success`, its description starting `Gray:` | `neutral` | allowed | merge allowed, **not proven**: no baseline to compare against ("Limits not tested"); accepted by the label ("Accepted by @login, not proven"); passed by an exception in the policy file; a failure let pass by the policy file's `mode: warn`; or a limit on a score with no known range, within its 95% interval (`Passed: limits passed, not proven`) |
 | Red | `failure` | `failure` | blocked | a limit not proven, a real regression, or something formyl couldn't judge |
 
 - **The status's description says the outcome**, the report's title: `Passed: inconclusive`, `Failed: limit not
@@ -185,9 +185,20 @@ required `formyl` never arrives in the queue, and the queue waits for it.
 ## Quality limits: `.formyl/policy.yml`
 
 A quality limit is the most you'll accept losing on a scorer or a metric: "this change costs at most 2 points of
-accuracy". The check is green only when the evidence shows the loss is smaller. A limit is proven when the 95%
-interval's worst end is inside it, over at least 10 cases. Anything else, an inconclusive result included, is
-**limit not proven**, and the check is red.
+accuracy". The check is green only when the evidence shows the loss is smaller, allowing for a failure the run's cases
+didn't happen to show. A limit is proven when the limit bound, which allows for one more case at the worst value the
+score allows, has its worst end inside it, over at least 10 cases. A range, a limit with a second end (`max_gain` or
+`max_decrease`), says how much a score may move either way, and is proven when both ends of the bound are inside it.
+Anything else, an inconclusive result included, is **limit not proven** (**range not proven** on a range's line), and
+the check is red.
+
+A score with a known range is a yes/no scorer, a number scorer with a scale, or `agent_error_rate`. A limit on any other
+score (a number scorer without a scale, or a metric such as latency) can't be proven: one case could be worse by any
+amount. Within its 95% interval it passes gray, `PASSED, NOT PROVEN`, the report neutral, and nothing is recorded;
+outside it, it's red. A scorer's verdict leaves out cases where the agent failed every trial, so set a limit on
+`agent_error_rate` beside your quality limits. The [guide](https://formyl.ai/docs/evaluations.md) says why a line's
+`At worst` can be further out than the comparison's interval, what `could miss a failure on 1 case in 109` means, and
+how to give an upload or human scorer a scale (a new scorer, with a new history).
 
 Limits live in `.formyl/policy.yml`, at the repository's root. Only that file is read: a `.formyl/policy.yml` in a
 subdirectory isn't.
@@ -198,8 +209,13 @@ mode: enforce # or warn: what fails is a warning, and the check is gray
 limits:
   - scorer: accuracy # a scorer's name or ID
     max_loss: 0.02 # in the score's own units: 2 points of a yes/no scorer
+  - metric: agent_error_rate # the share of trials the agent failed; it has a known range, so it can be proven
+    max_increase: 0.01
   - metric: latency_ms # an output metric; one where lower is better takes max_increase
-    max_increase: 200
+    max_increase: 200 # no known range: passes gray at best, never proven
+  - metric: output_tokens # a range: both ends inside it (gray at best here, as a metric)
+    max_increase: 40
+    max_decrease: 40 # beside max_increase; max_gain goes beside max_loss
 exceptions:
   - scorer: tone
     allow: worse # not_proven, worse or missing: what it lets pass
@@ -210,12 +226,13 @@ exceptions:
 Each limited score gets a line in the comment:
 
 ```
-accuracy: within your limit. At worst −1.4 points against a limit of −2 (estimate −0.4, 120 cases).
-accuracy: limit not proven. At worst −4.0 points against a limit of −2 (estimate −0.4, 18 cases). About 180 to 260 cases (rough) would likely prove this, about $40 to $55 for both runs.
+accuracy: within your limit. At worst −1.8 points against a limit of −2 (estimate −0.5, 600 cases).
+accuracy: limit not proven. At worst −2.2 points against a limit of −2 (estimate −0.5, 400 cases). 400 cases could miss a failure on 1 case in 109. About 560 to 720 cases would likely prove this, about $22.2 to $30 for both runs.
 ```
 
 - **How many cases would prove it.** When a limit isn't proven but the estimate itself is inside it, the line says how
-  many cases would likely prove it, and what that run would cost. When the dataset already has enough cases at the
+  many cases would likely prove it, and what that run would cost (for a range, both ends at once; `…keeps the range
+  unproven.` in the sentence below). When the dataset already has enough cases at the
   run's trials a case, it doesn't advise running the same experiment again: `The dataset already has enough cases;
   this run's difference is what keeps the limit unproven.` When the dataset's cases would do at more trials a case,
   it's the candidate run again over the same cases (`The dataset's 420 cases would likely prove this at 4 trials a
@@ -224,7 +241,7 @@ accuracy: limit not proven. At worst −4.0 points against a limit of −2 (esti
   line names them and the trials a case, `for both runs`. When no number of trials up to 10 would do, cases must
   be added: a new dataset version, which main's baseline isn't on, so it's both runs (`About 180 to 260 cases would
   likely prove this, about $40 to $55 for both runs.`). formyl asks api
-  with this comparison as the pilot, the policy file's limit, no change assumed and 80% power. It's advice: it never
+  with this comparison as the pilot, the policy file's limit (and a range's second end), no change assumed and 80% power. It's advice: it never
   changes the check. When api can't estimate it within 10 seconds a call, the line ends `More cases would narrow
   this.` See [Evaluations](https://formyl.ai/docs/evaluations.md) for every form of the line.
 - **Which file applies.** The limits and the mode come from the pull request's base commit, so a pull request can't
@@ -497,9 +514,9 @@ found, and why the check passed or failed.
 - **Regression**: a scorer named in `scorers`, or `agent_error_rate`, is worse, by more than noise. The check fails.
 - **Not judged**: compared, but a named scorer couldn't be judged (above). The check fails closed, unless
   `allow-uncompared`.
-- **Limit not proven**: compared, but a limit's worst end is outside it, or there were too few cases to prove it. The
-  check fails.
-- **Limits proven**: compared, and every limit is proven. Passes.
+- **Limit not proven**: compared, but a limit's worst end, or either end of a range, is outside it, or there were too
+  few cases to prove it. The check fails.
+- **Limits proven**: compared, and every limit and range is proven. Passes.
 - **Low coverage**: compared, but too few cases to tell: fewer than 10 matched cases (passes), or 10 or more matched
   and fewer than 10 usable pairs, the rest missing or errored (fails closed, unless `allow-uncompared`).
 - **Inconclusive**: compared, but a named scorer is within noise (or is a label scorer, with no verdict). Passes.

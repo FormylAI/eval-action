@@ -70,6 +70,13 @@ ${key}`, "utf8").digest("hex") }));
 // ../../packages/stats/src/rule.ts
 var MIN_CASES = 10;
 var SIGNIFICANCE = 0.05;
+function missableRate(n) {
+  if (!Number.isInteger(n) || n < 1) throw new RangeError(`n must be a whole number of at least 1, got ${n}`);
+  return 1 - 0.025 ** (1 / n);
+}
+function missableOneIn(n) {
+  return Math.floor(1 / missableRate(n) + 0.5);
+}
 
 // ../../packages/stats/src/size.ts
 var GATE_LEVEL = 0.95;
@@ -1354,6 +1361,44 @@ function withEnvironment(metadata, record) {
     throw new UsageError(`metadata key \`${FORMYL_ENVIRONMENT_KEY}\` is formyl's own`);
   return checkRunMetadata({ ...metadata, [FORMYL_ENVIRONMENT_KEY]: record }, "metadata");
 }
+function storedEnvironment(metadata) {
+  if (!isObject2(metadata)) return null;
+  const r = metadata[FORMYL_ENVIRONMENT_KEY];
+  if (!isObject2(r) || r.v !== 1 || !isObject2(r.team)) return null;
+  const formyl = r.formyl === void 0 ? {} : r.formyl;
+  if (!isObject2(formyl)) return null;
+  const scalar = (v) => typeof v === "string" || typeof v === "boolean" || typeof v === "number" && Number.isFinite(v);
+  if (!Object.values(formyl).every(scalar)) return null;
+  if (!Object.values(r.team).every((v) => typeof v === "string" || typeof v === "number" && Number.isFinite(v)))
+    return null;
+  const team = {};
+  for (const [k, v] of Object.entries(r.team)) if (nameProblem(k) === null) team[k] = v;
+  return { v: 1, formyl, team };
+}
+function environmentChanges(stored, now) {
+  if (stored === null) return null;
+  const out = [];
+  const add = (a, b, key) => {
+    const x = Object.hasOwn(a, key) ? a[key] : void 0;
+    const y = Object.hasOwn(b, key) ? b[key] : void 0;
+    if (x === void 0 ? y === void 0 : y !== void 0 && String(x) === String(y)) return;
+    out.push({ key, was: x ?? null, now: y ?? null });
+  };
+  const was = stored.formyl ?? {};
+  const current = now.formyl ?? {};
+  if (Object.keys(was).length > 0 && Object.keys(current).length > 0) {
+    for (const key of FORMYL_KEYS) if (key !== "machine") add(was, current, key);
+  }
+  for (const key of [.../* @__PURE__ */ new Set([...Object.keys(stored.team), ...Object.keys(now.team)])].sort())
+    add(stored.team, now.team, key);
+  return out;
+}
+function resumeEnvironmentWarning(runName2, changes, role) {
+  const value = (v) => v === null ? "(none)" : String(v);
+  const what = changes.map((c) => `${c.key} ${value(c.was)} \u2192 ${value(c.now)}`).join(", ");
+  const run = role ? `the ${role} run ${runName2}` : `run ${runName2}`;
+  return `warning: resuming ${run} in a different environment from the one it was made in: ${what}`;
+}
 
 // ../../packages/eval-core/src/git.ts
 import { execFile } from "node:child_process";
@@ -1397,7 +1442,13 @@ async function defaultBranch(cwd, env, flag) {
 import { randomBytes, randomUUID } from "node:crypto";
 var RUN_PAIR_KEY = "formyl.pairing";
 var RUN_PAIR_RULE = "alternate-v1";
-var PAIR_RESUME_MESSAGE = "a paired run can't be resumed yet: start a new pair instead";
+function pairRunAloneMessage(runId, record, hint) {
+  return `run ${runId} is the ${record.role} of pair ${record.id}, and one run of a pair isn't resumed alone: ` + (hint ? `resume the pair with ${hint}` : "resume the pair, with the baseline's command as well as the candidate's");
+}
+function splitCasesLine(n) {
+  return n === 1 ? "1 case had one version run before the interruption and the other after it, so its latency may not compare fairly." : `${n} cases had one version run before the interruption and the other after it, so their latency may not compare fairly.`;
+}
+var notAPairMessage = (runId) => `run ${runId} isn't one of a pair, so it can't be resumed as one: resume it on its own, without the baseline's command`;
 var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var SEED = /^[0-9a-f]{32}$/;
 function newRunPair() {
@@ -1421,6 +1472,44 @@ function runPairOf(metadata) {
   if (rule !== RUN_PAIR_RULE) return null;
   if (typeof seed !== "string" || !SEED.test(seed)) return null;
   return { id, role, rule, seed };
+}
+async function findRunPair(api, project, detail, record) {
+  const other = record.role === "baseline" ? "candidate" : "baseline";
+  const what = `run ${detail.id} is the ${record.role} of pair ${record.id}`;
+  const version = `${detail.dataset.name}@${detail.dataset.version}`;
+  let found = null;
+  for (const status of ["running", "finished"]) {
+    for await (const r of paged(
+      (cursor) => api.listRuns({
+        project,
+        dataset: detail.dataset.id,
+        version: detail.dataset.version,
+        status,
+        limit: 200,
+        ...cursor ? { cursor } : {}
+      }),
+      (a) => a.runs
+    )) {
+      const theirs = runPairOf(r.metadata);
+      if (r.id !== detail.id && theirs?.id === record.id && theirs.role === other) {
+        found = { id: r.id, record: theirs };
+        break;
+      }
+    }
+    if (found) break;
+  }
+  if (!found)
+    throw new UsageError(
+      `${what}, and its ${other} run isn't among ${version}'s running or finished runs (a failed or deleted run can't be resumed): start a new pair`
+    );
+  if (found.record.seed !== record.seed)
+    throw new UsageError(`${what}, and its ${other} run ${found.id} has another seed: start a new pair`);
+  const partner = await api.getRun(found.id);
+  if (partner.trials !== detail.trials)
+    throw new UsageError(
+      `${what}, and its ${other} run ${partner.id} has ${partner.trials} trials a case, not ${detail.trials}: start a new pair`
+    );
+  return record.role === "baseline" ? { baseline: detail, candidate: partner } : { baseline: partner, candidate: detail };
 }
 
 // ../../packages/eval-core/src/engine.ts
@@ -1734,6 +1823,60 @@ async function environmentRecord(input2, deps) {
   };
   return { v: 1, formyl, team };
 }
+async function resumedScorers(api, project, detail, named2, checkScorers) {
+  const projectScorers = await collect(
+    paged(
+      (c) => api.listScorers(project, void 0, c, true),
+      (a) => a.scorers
+    )
+  );
+  const scorers = projectScorers.filter((s) => detail.scorers.includes(s.id)).map(runScorerOf);
+  const others = named2.filter((n) => !scorers.some((s) => isNamed(s, [n])));
+  refusePairwise(
+    others.flatMap((n) => {
+      const s = projectScorers.filter((x) => isNamed(x, [n])).at(-1);
+      return s ? [runScorerOf(s)] : [];
+    }),
+    others
+  );
+  checkScorers?.(scorers);
+  return scorers;
+}
+function refuseOtherDataset(wanted, detail) {
+  if (wanted && (wanted.name !== detail.dataset.name && wanted.name !== detail.dataset.id || wanted.version !== void 0 && wanted.version !== detail.dataset.version))
+    throw new UsageError(
+      `run ${detail.id} is of ${detail.dataset.name}@${detail.dataset.version}, not ${wanted.name}${wanted.version ? `@${wanted.version}` : ""}`
+    );
+}
+async function warnResumedEnvironment(input2, deps, runs) {
+  const stored = runs.flatMap(({ run, role }) => {
+    const record = storedEnvironment(run.metadata);
+    return record === null ? [] : [{ run, role, record }];
+  });
+  const [first] = stored;
+  if (first === void 0) return;
+  let now;
+  try {
+    now = await environmentRecord({ ...input2, trials: first.run.trials }, deps);
+  } catch (e) {
+    if (!(e instanceof UsageError)) throw e;
+    deps.log(`warning: the environment isn't compared with the run's: ${e.message}`);
+    return;
+  }
+  for (const { run, role, record } of stored) {
+    const changes = environmentChanges(record, now) ?? [];
+    if (changes.length > 0) deps.log(resumeEnvironmentWarning(run.name, changes, role));
+  }
+}
+async function completedPairs(api, runId) {
+  const done = /* @__PURE__ */ new Set();
+  for await (const o of paged(
+    (c) => api.listOutputs(runId, c),
+    (a) => a.outputs
+  ))
+    if (o.status !== null) done.add(pairKey(o.caseKey, o.trial));
+  return done;
+}
 async function runEvaluation(input2, deps) {
   const { api, log } = deps;
   const { project } = input2;
@@ -1745,39 +1888,15 @@ async function runEvaluation(input2, deps) {
   if (input2.resume) {
     const detail = await api.getRun(input2.resume);
     const runPair = runPairOf(detail.metadata);
-    if (runPair)
-      throw new UsageError(
-        `run ${detail.id} is the ${runPair.role} of pair ${runPair.id}, and ${PAIR_RESUME_MESSAGE}; the pair's runs stay running`
-      );
-    if (input2.dataset && (input2.dataset.name !== detail.dataset.name && input2.dataset.name !== detail.dataset.id || input2.dataset.version !== void 0 && input2.dataset.version !== detail.dataset.version))
-      throw new UsageError(
-        `run ${detail.id} is of ${detail.dataset.name}@${detail.dataset.version}, not ${input2.dataset.name}${input2.dataset.version ? `@${input2.dataset.version}` : ""}`
-      );
+    if (runPair) throw new UsageError(pairRunAloneMessage(detail.id, runPair, deps.pairResumeHint?.(detail.id)));
+    refuseOtherDataset(input2.dataset, detail);
     if (detail.status === "finished") log(`run ${detail.name} is finished; running the outputs it is missing, if any`);
     run = detail;
     dataset = await findDataset(api, project, { name: detail.dataset.id, version: detail.dataset.version });
-    const projectScorers = await collect(
-      paged(
-        (c) => api.listScorers(project, void 0, c, true),
-        (a) => a.scorers
-      )
-    );
-    scorers = projectScorers.filter((s) => detail.scorers.includes(s.id)).map(runScorerOf);
-    const others = input2.scorers.filter((n) => !scorers.some((s) => isNamed(s, [n])));
-    refusePairwise(
-      others.flatMap((n) => {
-        const s = projectScorers.filter((x) => isNamed(x, [n])).at(-1);
-        return s ? [runScorerOf(s)] : [];
-      }),
-      others
-    );
-    deps.checkScorers?.(scorers);
-    for await (const o of paged(
-      (c) => api.listOutputs(detail.id, c),
-      (a) => a.outputs
-    ))
-      if (o.status !== null) completed.add(pairKey(o.caseKey, o.trial));
+    scorers = await resumedScorers(api, project, detail, input2.scorers, deps.checkScorers);
+    for (const k of await completedPairs(api, detail.id)) completed.add(k);
     before = completed.size;
+    if (before < dataset.caseCount * detail.trials) await warnResumedEnvironment(input2, deps, [{ run: detail }]);
   } else {
     if (!input2.dataset) throw new UsageError("--dataset is required (or --resume <runId>)");
     ({ dataset, scorers } = await newRunParts(api, project, input2.dataset, input2.scorers, deps.checkScorers));
@@ -2194,7 +2313,7 @@ var POLICY_FILE = ".formyl/policy.yml";
 var EXCEPTION_MAX_DAYS = 90;
 var ALLOWS = ["not_proven", "worse", "missing"];
 var ROOT_KEYS = ["version", "mode", "limits", "exceptions"];
-var LIMIT_KEYS = ["scorer", "metric", "max_loss", "max_increase"];
+var LIMIT_KEYS = ["scorer", "metric", "max_loss", "max_increase", "max_gain", "max_decrease"];
 var EXCEPTION_KEYS = ["scorer", "metric", "allow", "reason", "expires"];
 var isMap = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 var has = (m, key) => Object.hasOwn(m, key);
@@ -2269,9 +2388,21 @@ function validatePolicy(raw, path, lineOf = () => null) {
     const bound = m[key];
     if (typeof bound !== "number") fail(`${kp}.${key}`, `${kp}.${key} must be a number, not ${kind(bound)}`);
     if (bound < 0) fail(`${kp}.${key}`, `${kp}.${key} must be 0 or more`);
+    if (has(m, "max_gain") && has(m, "max_decrease")) fail(kp, `${kp} has both max_gain and max_decrease; give one`);
+    if (has(m, "max_gain") && key !== "max_loss")
+      fail(kp, `${kp}: max_gain goes with max_loss; beside max_increase the second end is max_decrease`);
+    if (has(m, "max_decrease") && key !== "max_increase")
+      fail(kp, `${kp}: max_decrease goes with max_increase; beside max_loss the second end is max_gain`);
+    const second = key === "max_loss" ? "max_gain" : "max_decrease";
+    const end = has(m, second) ? m[second] : void 0;
+    if (end !== void 0) {
+      if (typeof end !== "number") fail(`${kp}.${second}`, `${kp}.${second} must be a number, not ${kind(end)}`);
+      if (bound === 0) fail(`${kp}.${key}`, `${kp}.${key} must be above 0 in a range`);
+      if (!(end > 0)) fail(`${kp}.${second}`, `${kp}.${second} must be above 0 in a range`);
+    }
     const first = limits.findIndex((l) => sameTarget(l, t));
     if (first !== -1) fail(kp, `${kp} is a second limit on ${describeTarget(t)}, after limits[${first}]`);
-    const by = key === "max_loss" ? { maxLoss: bound } : { maxIncrease: bound };
+    const by = key === "max_loss" ? { maxLoss: bound, ...end === void 0 ? {} : { maxGain: end } } : { maxIncrease: bound, ...end === void 0 ? {} : { maxDecrease: end } };
     limits.push({ ...t, ...by, line: lineOf(kp) });
   }
   const exceptions = [];
@@ -2548,18 +2679,27 @@ async function fetchLimitEstimates(api, q) {
     return left > 0 ? Math.min(timeoutMs, left) : null;
   };
   const estimates = {};
-  for (const l of q.limits.filter(wantsEstimate)) {
+  for (const l of q.limits.filter(asksEstimate)) {
     const first = allowed();
     if (first === null) break;
     const target = "scorer" in l.target ? {
       scorer: q.comparison.scorers.find((s) => s.presentIn === "both" && s.scorer.name === nameOfTarget(l))?.scorer.id ?? nameOfTarget(l)
     } : { metric: l.target.metric };
-    const query = { baseline: q.baseline, candidate: q.candidate, ...target, limit: l.limit, effect: 0, power: 0.8 };
-    const alone = await askEstimate(api, { ...query, arms: "candidate" }, first, q.signal);
+    const query = {
+      baseline: q.baseline,
+      candidate: q.candidate,
+      ...target,
+      limit: l.limit,
+      ...l.gain === null ? {} : { gain: l.gain },
+      effect: 0,
+      power: 0.8
+    };
+    const fits = (e) => e && estimateFits(l, e) ? e : null;
+    const alone = fits(await askEstimate(api, { ...query, arms: "candidate" }, first, q.signal));
     let estimate = alone;
     if (alone && needsBothRuns(alone)) {
       const second = allowed();
-      estimate = second === null ? null : await askEstimate(api, { ...query, arms: "both" }, second, q.signal);
+      estimate = second === null ? null : fits(await askEstimate(api, { ...query, arms: "both" }, second, q.signal));
     }
     if (estimate) estimates[limitKey(l.target)] = estimate;
   }
@@ -2787,7 +2927,8 @@ async function compareWithBaseline(api, q, log) {
     project: q.project,
     trials: trialsOf(fetched.comparison)
   });
-  if (decision.limits.some(wantsEstimate)) log("estimating how many cases would prove each limit");
+  const asked = decision.limits.filter(asksEstimate);
+  if (asked.length > 0) log(`estimating how many cases would prove each ${limitWord(asked, true)}`);
   const estimates = await fetchLimitEstimates(api, {
     baseline: info.id,
     candidate: q.runId,
@@ -2812,6 +2953,7 @@ async function compareWithBaseline(api, q, log) {
 
 // ../../packages/eval-core/src/decide.ts
 var POLICY_CHANGED = `This changes ${POLICY_FILE}'s limits; they apply after merge.`;
+var OLD_API_NOTE = "This api doesn't answer limit bounds yet, so limits were judged on the 95% interval, as before.";
 var LIMITS_NOT_TESTED = "Limits not tested: there's no baseline of this dataset version yet. This pull request can merge; the check is gray, not green.";
 var matches = (s, name) => s.scorer.name === name || s.scorer.id.toLowerCase() === name.toLowerCase();
 var nameOf = (t) => "scorer" in t ? t.scorer : t.metric;
@@ -2831,16 +2973,53 @@ function limitedNames(policy) {
     else metrics.push(l.metric);
   return { scorers, metrics };
 }
-function judged(target, limit, direction, points, v, unset = false) {
-  const base = { target, limit, direction, points, unset };
-  if (v === void 0) return { ...base, proven: false, why: "missing", bound: null, mean: null, n: 0 };
-  if (v === null) return { ...base, proven: false, why: "no_verdict", bound: null, mean: null, n: 0 };
-  const bound = direction === "higher_is_better" ? v.low : v.high;
-  const seen = { bound, mean: v.mean, n: v.n };
+function judged(target, limit, direction, points, v, unset = false, gain = null) {
+  const base = { target, limit, direction, points, unset, gain, outside: [], outOfScale: false };
+  const none = { bound: null, mean: null, n: 0, farBound: null, intervalBound: null, intervalFarBound: null };
+  if (v === void 0) return { ...base, proven: false, why: "missing", judgedOn: "not_computed", ...none };
+  if (v === null) return { ...base, proven: false, why: "no_verdict", judgedOn: "not_computed", ...none };
+  const higher = direction === "higher_is_better";
+  const intervalBound = higher ? v.low : v.high;
+  const intervalFarBound = gain === null ? null : higher ? v.high : v.low;
+  const because = v.limitBoundBecause ?? null;
+  const judgedOn = !("limitBound" in v) ? "interval" : v.limitBound ? "limit_bound" : because === null || because === "values_out_of_range" ? "no_range" : because === "too_many_values" ? "too_many_values" : "not_computed";
+  const outOfScale = judgedOn === "no_range" && because === "values_out_of_range";
+  const lb = judgedOn === "limit_bound" ? v.limitBound : null;
+  const bound = lb ? higher ? lb.low : lb.high : intervalBound;
+  const farBound = gain === null ? null : lb ? higher ? lb.high : lb.low : intervalFarBound;
+  const seen = { bound, mean: v.mean, n: v.n, farBound, intervalBound, intervalFarBound, judgedOn, outOfScale };
   if (v.kind === "too_few" || v.n < MIN_CASES) return { ...base, proven: false, why: "too_few", ...seen };
-  if (bound === null) return { ...base, proven: false, why: "no_verdict", ...seen };
-  const proven = direction === "higher_is_better" ? bound > -limit : bound < limit;
-  return { ...base, proven, why: proven ? "within" : "outside", ...seen };
+  if (judgedOn === "not_computed" || bound === null || gain !== null && farBound === null)
+    return { ...base, proven: false, why: "no_verdict", ...seen };
+  const lossIn = higher ? bound > -limit : bound < limit;
+  const gainIn = gain === null || (higher ? farBound < gain : farBound > -gain);
+  const lowIn = higher ? lossIn : gainIn;
+  const highIn = higher ? gainIn : lossIn;
+  const outside = [...lowIn ? [] : ["low"], ...highIn ? [] : ["high"]];
+  const inside = lossIn && gainIn;
+  const proven = inside && !grayAtBest(judgedOn);
+  return { ...base, proven, why: inside ? "within" : "outside", ...seen, outside };
+}
+var grayAtBest = (j) => j === "no_range" || j === "too_many_values";
+var passesGray = (l) => grayAtBest(l.judgedOn) && l.why === "within";
+function sizeLimited(l) {
+  if (l.judgedOn !== "limit_bound" || l.proven || l.why !== "outside" || l.n < MIN_CASES) return false;
+  if (l.intervalBound === null) return false;
+  const higher = l.direction === "higher_is_better";
+  const lossIn = higher ? l.intervalBound > -l.limit : l.intervalBound < l.limit;
+  if (l.gain === null) return lossIn;
+  if (l.intervalFarBound === null) return false;
+  return lossIn && (higher ? l.intervalFarBound < l.gain : l.intervalFarBound > -l.gain);
+}
+var couldMiss = (n) => `${count(n, "case")} could miss a failure on 1 case in ${missableOneIn(n)}.`;
+function noRangeEnding(l, kind2) {
+  const name = nameOf(l.target);
+  if (l.judgedOn === "too_many_values")
+    return `${name} has too many distinct scores to bound in time, so its ${kind2} can't be proven on this run.` + (l.why === "within" ? ` ${couldMiss(l.n)}` : "");
+  if (l.outOfScale)
+    return `Some of ${name}'s stored scores are outside its scale, so its ${kind2} can't be proven.` + (l.why === "within" ? ` ${couldMiss(l.n)}` : "");
+  const scale = "scorer" in l.target ? ` Give ${name} a scale to prove it (a scorer with a scale starts a new history).` : "";
+  return `A mean with no ceiling can't be proven: ${couldMiss(l.n)}${scale}`;
 }
 function judgeLimits(c, limits) {
   return limits.map((l) => {
@@ -2850,14 +3029,17 @@ function judgeLimits(c, limits) {
       const both = scorers.find((s2) => s2.presentIn === "both");
       const s = both ?? scorers[0];
       const target = { scorer: s?.scorer.name ?? l.scorer };
-      return judged(target, limit, "higher_is_better", s?.valueType === "boolean", both ? both.verdict : void 0);
+      const gain2 = "maxLoss" in l ? l.maxGain ?? null : null;
+      const v2 = both ? both.verdict : void 0;
+      return judged(target, limit, "higher_is_better", s?.valueType === "boolean", v2, false, gain2);
     }
     const m = c.metrics.find((x) => x.metric === l.metric);
     const byBound = "maxIncrease" in l ? "lower_is_better" : "higher_is_better";
     const direction = m && !informational(m) && !unsetDirection(m) ? m.direction : byBound;
     const unset = m?.presentIn === "both" && unsetDirection(m);
     const v = m?.presentIn === "both" ? unset ? null : m.verdict : void 0;
-    return judged({ metric: l.metric }, limit, direction, false, v, unset);
+    const gain = "maxLoss" in l ? l.maxGain ?? null : l.maxDecrease ?? null;
+    return judged({ metric: l.metric }, limit, direction, false, v, unset, gain);
   });
 }
 var withSign = (x, text) => Number(text) === 0 ? text : `${x > 0 ? "+" : "\u2212"}${text}`;
@@ -2869,10 +3051,26 @@ function boundText(bound, edge, points) {
     digits++;
   return withSign(bound, digitsOf(bound * scale, points, digits));
 }
+function limitWord(limits, each = false) {
+  const ranges = limits.filter((l) => l.gain !== null).length;
+  const word = (kind2, n) => each || n === 1 ? kind2 : `${kind2}s`;
+  const parts = [word("limit", limits.length - ranges), word("range", ranges)];
+  return ranges === 0 ? parts[0] : ranges === limits.length ? parts[1] : parts.join(" and ");
+}
 var limitKey = (t) => "scorer" in t ? `scorer:${t.scorer}` : `metric:${t.metric}`;
 function wantsEstimate(l) {
   if (l.proven || l.why !== "outside" || l.bound === null || l.mean === null) return false;
+  if (l.gain !== null) {
+    const { low, high } = rangeEdges(l);
+    return l.mean > low && l.mean < high;
+  }
   return l.direction === "higher_is_better" ? l.mean > -l.limit : l.mean < l.limit;
+}
+var asksEstimate = (l) => wantsEstimate(l) && l.judgedOn !== "too_many_values";
+var estimateFits = (l, e) => usableEstimate(e) && (e.assumed.gain ?? null) === l.gain;
+function rangeEdges(l) {
+  const gain = l.gain;
+  return l.direction === "higher_is_better" ? { low: -l.limit, high: gain } : { low: -gain, high: l.limit };
 }
 function datasetTrials(e) {
   const n = e.casesNeeded;
@@ -2940,12 +3138,16 @@ function unpricedNote(e, scale) {
 }
 var ONE_CASE_DOMINATES = "One case drives most of the variation, so plan for the high end.";
 var ENOUGH_CASES = "The dataset already has enough cases; this run's difference is what keeps the limit unproven.";
-function estimateEnding(e) {
+var ENOUGH_CASES_RANGE = "The dataset already has enough cases; this run's difference is what keeps the range unproven.";
+function estimateEnding(e, kind2, gray = false) {
   const n = e.casesNeeded;
-  if (n.toAdd.high === 0) return ENOUGH_CASES;
   const rough = e.pilot.rough ? " (rough)" : "";
   const tail = e.pilot.roughBecause.includes("one_case_dominates") ? ` ${ONE_CASE_DOMINATES}` : "";
+  if (!gray && e.provable === false) return null;
+  if (n.toAdd.high === 0) return kind2 === "range" ? ENOUGH_CASES_RANGE : ENOUGH_CASES;
   const trials = datasetTrials(e);
+  if (gray && trials !== null)
+    return `The dataset's ${n.datasetCases} cases would likely keep it within your ${kind2} at ${count(trials, "trial")} a case${rough}, passing gray.${tail}`;
   if (trials !== null) {
     const per = e.cost?.perOutput ?? null;
     const perLow = per ? (per.agentMicros?.low ?? 0) + per.judgeMicros.low : 0;
@@ -2960,15 +3162,20 @@ function estimateEnding(e) {
     return `The dataset's ${n.datasetCases} cases would likely prove this at ${count(trials, "trial")} a case${rough}${cost2}.${cost2 ? unpricedNote(e, toRun) : ""}${tail}`;
   }
   if (e.assumed.arms === "candidate") return null;
+  if (gray)
+    return `About ${countRange(n.low, n.high)} cases${rough} would likely keep it within your ${kind2}, passing gray.${tail}`;
   const cost = costClause(e, e.cost?.totalMicros ?? null);
   const left = cost ? unpricedNote(e, (c) => c) : "";
   return `About ${countRange(n.low, n.high)} cases${rough} would likely prove this${cost}.${left}${tail}`;
 }
 function renderLimit(l, project, estimate) {
+  if (l.gain !== null) return renderRange(l, project, estimate);
   const name = nameOf(l.target);
   if (l.why === "missing") return `${name}: limit not proven, not in both runs.`;
   if (l.unset) return `${name}: limit not proven, ${setDirection(name, project)}`;
   if (l.why === "too_few") return `${name}: limit not proven, too few cases (${l.n} of the ${MIN_CASES} needed).`;
+  if (l.why === "no_verdict" && l.judgedOn === "not_computed" && l.n > 0)
+    return `${name}: limit not proven, api gave no limit bound to judge it by.`;
   if (l.why === "no_verdict" || l.bound === null) return `${name}: limit not proven, no verdict to judge it by.`;
   const higher = l.direction === "higher_is_better";
   const edge = higher ? -l.limit : l.limit;
@@ -2977,9 +3184,54 @@ function renderLimit(l, project, estimate) {
   const estimateText = l.mean === null ? "\u2013" : withSign(l.mean, digitsOf(l.mean * scale, l.points, l.points ? 1 : 3));
   const at2 = `At worst ${boundText(l.bound, edge, l.points)}${l.points ? " points" : ""} against a limit of ${limitText} (estimate ${estimateText}, ${count(l.n, "case")}).`;
   if (l.proven) return `${name}: within your limit. ${at2}`;
-  if (!wantsEstimate(l)) return `${name}: limit not proven. ${at2} The estimate itself is on or outside the limit.`;
-  const ending = usableEstimate(estimate) && estimateEnding(estimate) || "More cases would narrow this.";
-  return `${name}: limit not proven. ${at2} ${ending}`;
+  if (passesGray(l))
+    return `${name}: within your limit on these ${count(l.n, "case")}, not proven. ${at2} ${noRangeEnding(l, "limit")}`;
+  const scaleNote = l.outOfScale || l.judgedOn === "too_many_values" ? ` ${noRangeEnding(l, "limit")}` : "";
+  if (!wantsEstimate(l))
+    return `${name}: limit not proven. ${at2} The estimate itself is on or outside the limit.${scaleNote}`;
+  if (l.judgedOn === "too_many_values") return `${name}: limit not proven. ${at2}${scaleNote}`;
+  const miss = sizeLimited(l) ? ` ${couldMiss(l.n)}` : "";
+  const ending = estimateFits(l, estimate) && estimateEnding(estimate, "limit", l.judgedOn === "no_range") || "More cases would narrow this.";
+  return `${name}: limit not proven. ${at2}${miss} ${ending}${scaleNote}`;
+}
+function renderRange(l, project, estimate) {
+  const name = nameOf(l.target);
+  if (l.why === "missing") return `${name}: range not proven, not in both runs.`;
+  if (l.unset) return `${name}: range not proven, ${setDirection(name, project)}`;
+  if (l.why === "too_few") return `${name}: range not proven, too few cases (${l.n} of the ${MIN_CASES} needed).`;
+  if (l.why === "no_verdict" && l.judgedOn === "not_computed" && l.n > 0)
+    return `${name}: range not proven, api gave no limit bound to judge it by.`;
+  if (l.why === "no_verdict" || l.bound === null || l.farBound === null)
+    return `${name}: range not proven, no verdict to judge it by.`;
+  const edges = rangeEdges(l);
+  const higher = l.direction === "higher_is_better";
+  const [low, high] = higher ? [l.bound, l.farBound] : [l.farBound, l.bound];
+  const scale = l.points ? 100 : 1;
+  const pts = l.points ? " points" : "";
+  const edgeText = (edge) => withSign(edge, fmt(Math.abs(edge) * scale));
+  const lowText = boundText(low, edges.low, l.points);
+  const highText = boundText(high, edges.high, l.points);
+  const estimateText = l.mean === null ? "\u2013" : withSign(l.mean, digitsOf(l.mean * scale, l.points, l.points ? 1 : 3));
+  const tail = `against a range of ${edgeText(edges.low)} to ${edgeText(edges.high)} (estimate ${estimateText}, ${count(l.n, "case")}).`;
+  const between = `Between ${lowText} and ${highText}${pts}`;
+  if (l.proven) return `${name}: within your range. ${between} ${tail}`;
+  if (passesGray(l))
+    return `${name}: within your range on these ${count(l.n, "case")}, not proven. ${between} ${tail} ${noRangeEnding(l, "range")}`;
+  const scaleNote = l.outOfScale || l.judgedOn === "too_many_values" ? ` ${noRangeEnding(l, "range")}` : "";
+  const inside = wantsEstimate(l);
+  const lowOut = low <= edges.low;
+  const highOut = high >= edges.high;
+  const shown2 = inside && lowOut !== highOut ? lowOut ? `Down to ${lowText}${pts}` : `Up to ${highText}${pts}` : between;
+  if (inside && l.judgedOn === "too_many_values") return `${name}: range not proven. ${shown2} ${tail}${scaleNote}`;
+  if (inside) {
+    const miss = sizeLimited(l) ? ` ${couldMiss(l.n)}` : "";
+    const ending = estimateFits(l, estimate) && estimateEnding(estimate, "range", l.judgedOn === "no_range") || "More cases would narrow this.";
+    return `${name}: range not proven. ${shown2} ${tail}${miss} ${ending}${scaleNote}`;
+  }
+  const mean = l.mean;
+  const way = mean >= edges.high ? "upward" : "downward";
+  const where2 = mean === edges.high || mean === edges.low ? "on the range's end" : "outside the range";
+  return `${name}: range not proven. ${shown2} ${tail} It changed by more than the range allows, ${way}; the estimate itself is ${where2}.${scaleNote}`;
 }
 function renderLimits(limits, { project, estimates = {} } = {}) {
   return limits.map((l) => {
@@ -2987,6 +3239,9 @@ function renderLimits(limits, { project, estimates = {} } = {}) {
     return renderLimit(l, project, Object.hasOwn(estimates, key) ? estimates[key] : void 0);
   });
 }
+var ranged = (l) => "maxGain" in l || "maxDecrease" in l;
+var takesLoss = (range) => range ? "max_loss and max_gain, the most it may lose and gain" : "max_loss, the most it may lose";
+var takesIncrease = (range) => range ? "max_increase and max_decrease, the most it may rise and fall" : "max_increase, the most it may rise";
 function policyProblem(c, policy, today) {
   if (c) {
     const limitedScorer = [];
@@ -3006,7 +3261,7 @@ function policyProblem(c, policy, today) {
           );
         if (s.valueType === "label")
           return at2("scorer", `${s.scorer.name} is a label scorer, which has no interval to judge a limit by`);
-        if ("maxIncrease" in l) return at2("max_increase", "a scorer takes max_loss, the most it may lose");
+        if ("maxIncrease" in l) return at2("max_increase", `a scorer takes ${takesLoss(ranged(l))}`);
         continue;
       }
       limitedScorer.push(void 0);
@@ -3016,9 +3271,9 @@ function policyProblem(c, policy, today) {
       if (unsetDirection(m)) continue;
       const direction = m?.direction ?? "lower_is_better";
       if (direction === "lower_is_better" && "maxLoss" in l)
-        return at2("max_loss", `${l.metric} is lower is better, so it takes max_increase, the most it may rise`);
+        return at2("max_loss", `${l.metric} is lower is better, so it takes ${takesIncrease(ranged(l))}`);
       if (direction === "higher_is_better" && "maxIncrease" in l)
-        return at2("max_increase", `${l.metric} is higher is better, so it takes max_loss, the most it may lose`);
+        return at2("max_increase", `${l.metric} is higher is better, so it takes ${takesLoss(ranged(l))}`);
     }
   }
   for (const [i, e] of policy.exceptions.entries())
@@ -3070,6 +3325,7 @@ function colourOf(failures, excepted, q) {
     return { colour: "red", why: "failed", acceptedBy: null };
   }
   if (excepted > 0) return { colour: "gray", why: "exception", acceptedBy: null };
+  if ((q.passedGray ?? 0) > 0) return { colour: "gray", why: "not_provable", acceptedBy: null };
   return { colour: q.green === "no_baseline" ? "gray" : "green", why: q.green, acceptedBy: null };
 }
 var warnLine = (path) => `Warn mode: ${path} sets mode: warn, so what failed is a warning and the check is gray, not green.`;
@@ -3120,7 +3376,7 @@ function decide(c, q) {
       raw.push({ target: { metric: name }, kind: "worse", text: `${name} is worse: ${describeVerdict(v)}` });
   }
   for (const l of limits)
-    if (!l.proven) raw.push({ target: l.target, kind: "not_proven", text: renderLimit(l, q.project) });
+    if (!l.proven && !passesGray(l)) raw.push({ target: l.target, kind: "not_proven", text: renderLimit(l, q.project) });
   const exceptions = policy?.exceptions ?? [];
   const expired = exceptions.filter((e) => exceptionState(e, q.today) === "expired");
   const inForce = exceptions.filter((e) => exceptionState(e, q.today) === "in_force");
@@ -3138,7 +3394,8 @@ function decide(c, q) {
   const decided = colourOf(failures, excepted.length, {
     warn: policy?.mode === "warn",
     acceptedBy: q.acceptedBy ?? null,
-    green: "passed"
+    green: "passed",
+    passedGray: limits.filter(passesGray).length
   });
   const notes = [
     ...decided.why === "accepted" ? [`Accepted by @${decided.acceptedBy}, not proven.`] : [],
@@ -3147,6 +3404,7 @@ function decide(c, q) {
       (e) => `Unused exception: ${describeException(e, path)} matched nothing; remove it if it's no longer needed.`
     ),
     ...decided.why === "warn_mode" ? [warnLine(path)] : [],
+    ...limits.some((l) => l.judgedOn === "interval") ? [OLD_API_NOTE] : [],
     ...changed
   ];
   const policyPath = policy?.path ?? null;
@@ -3222,7 +3480,7 @@ function capText(text) {
   return `${text.slice(0, end)}\u2026`;
 }
 function acceptanceOf(d, q) {
-  if (d.colour !== "gray") return null;
+  if (d.colour !== "gray" || d.why === "not_provable") return null;
   const why = d.why;
   const first = d.excepted[0]?.exception;
   const by = why === "accepted" ? { kind: "label", login: d.acceptedBy ?? "" } : why === "exception" ? { kind: "exception", path: d.policyPath ?? POLICY_FILE, line: first?.line ?? null } : null;
@@ -3287,6 +3545,7 @@ var OUTCOME_LABELS = {
   regression: "Regression",
   not_judged: "Not judged",
   limit_not_proven: "Limit not proven",
+  limits_passed: "Limits passed, not proven",
   low_coverage: "Low coverage",
   limits_proven: "Limits proven",
   inconclusive: "Inconclusive",
@@ -3394,6 +3653,15 @@ function decisionWhy(d, why, outcomeFails, instead) {
   if (d.colour === "red" && !outcomeFails) return instead;
   return why;
 }
+function grayWhy(ls) {
+  const ranges = ls.filter((l) => l.gain !== null).length;
+  const kind2 = ranges === 0 ? "limit" : ranges === ls.length ? "range" : "limit or range";
+  const many = ls.filter((l) => l.judgedOn === "too_many_values").length;
+  const passes = "passes gray when its 95% interval is inside it, and fails when it isn't";
+  if (many === 0) return `A ${kind2} on a score with no known range ${passes}: no number of cases proves it.`;
+  if (many === ls.length) return `A ${kind2} whose bound can't be computed in time ${passes}.`;
+  return `A ${kind2} on a score with no known range, or whose bound can't be computed in time, ${passes}.`;
+}
 function explainComparison(c, named2, decision, opts = {}) {
   const names = opts.names ?? CLI_NAMES;
   const matched = c.cases.matched;
@@ -3416,7 +3684,8 @@ function explainComparison(c, named2, decision, opts = {}) {
   const compared = "formyl compared this run with the baseline";
   const allow = names.allowUncompared;
   const limited = decision.limits.length > 0;
-  const unproven = decision.limits.filter((l) => !l.proven);
+  const unproven = decision.limits.filter((l) => !l.proven && !passesGray(l));
+  const passedGray = decision.limits.filter(passesGray);
   let outcome2;
   let headline;
   let why;
@@ -3437,8 +3706,21 @@ function explainComparison(c, named2, decision, opts = {}) {
   } else if (unproven.length > 0) {
     outcome2 = "limit_not_proven";
     const ns = unproven.map((l) => targetName(l.target));
-    headline = `${compared}, but couldn't show that ${list(ns)} stayed within your ${ns.length === 1 ? "limit" : "limits"}.`;
-    why = `A limit is proven only when the 95% interval's worst end is inside it, over at least ${MIN_CASES} cases; an unproven limit fails the check.`;
+    headline = `${compared}, but couldn't show that ${list(ns)} stayed within your ${limitWord(unproven)}.`;
+    const ranges = unproven.filter((l) => l.gain !== null).length;
+    const newApi = decision.limits.some((l) => l.judgedOn !== "interval" && (l.judgedOn !== "not_computed" || l.n > 0));
+    const grayOnly = unproven.every(
+      (l) => (l.judgedOn === "no_range" || l.judgedOn === "too_many_values") && l.why === "outside"
+    );
+    const worst = "even with one more case at the worst value the score allows";
+    why = grayOnly ? grayWhy(unproven) : newApi ? ranges === 0 ? `A limit is proven only when it holds ${worst}, over at least ${MIN_CASES} cases; an unproven limit fails the check.` : ranges === unproven.length ? `A range is proven only when both its ends hold ${worst}, over at least ${MIN_CASES} cases; an unproven range fails the check.` : `A limit is proven only when it holds ${worst}, and a range only when both its ends do, over at least ${MIN_CASES} cases; an unproven limit or range fails the check.` : ranges === 0 ? `A limit is proven only when the 95% interval's worst end is inside it, over at least ${MIN_CASES} cases; an unproven limit fails the check.` : ranges === unproven.length ? `A range is proven only when both ends of the 95% interval are inside it, over at least ${MIN_CASES} cases; an unproven range fails the check.` : `A limit is proven only when the 95% interval's worst end is inside it, and a range only when both ends are, over at least ${MIN_CASES} cases; an unproven limit or range fails the check.`;
+  } else if (passedGray.length > 0 && !gateFailed) {
+    outcome2 = "limits_passed";
+    const ns = passedGray.map((l) => targetName(l.target));
+    const many = passedGray.filter((l) => l.judgedOn === "too_many_values").length;
+    const has2 = ns.length === 1 ? "it has" : "they have";
+    headline = `${compared}, and ${list(ns)} stayed within your ${limitWord(passedGray)}, but ` + (many === 0 ? `can't be proven: ${has2} no known range.` : many === passedGray.length ? `can't be proven on this run: ${has2} too many distinct scores to bound in time.` : "can't be proven: they have no known range, or too many distinct scores to bound in time.");
+    why = grayWhy(passedGray);
   } else if (few.length > 0) {
     outcome2 = "low_coverage";
     if (matched < MIN_CASES) {
@@ -3452,8 +3734,10 @@ function explainComparison(c, named2, decision, opts = {}) {
   } else if (limited && !gateFailed) {
     outcome2 = "limits_proven";
     const ns = decision.limits.map((l) => targetName(l.target));
-    headline = `${compared}, and ${list(ns)} stayed within your ${ns.length === 1 ? "limit" : "limits"}, proven by the 95% interval.`;
-    why = "Every limit is proven, and nothing that can fail the check is worse.";
+    const how = decision.limits.some((l) => l.judgedOn === "limit_bound") ? "proven allowing for a failure the cases didn't show" : "proven by the 95% interval";
+    headline = `${compared}, and ${list(ns)} stayed within your ${limitWord(decision.limits)}, ${how}.`;
+    const kinds = limitWord(decision.limits, true);
+    why = `Every ${kinds} is proven, and nothing that can fail the check is worse.`;
   } else if (noise.length > 0 || counts.length > 0) {
     outcome2 = "inconclusive";
     const clauses = [];
@@ -3557,9 +3841,17 @@ var failsCheck = (d) => d !== null && d.colour === "red" && (d.why === "policy_e
 // ../../packages/eval-core/src/paired.ts
 import { rm as rm2 } from "node:fs/promises";
 var ROLES = ["baseline", "candidate"];
-async function runPairedEvaluation(input2, deps) {
-  if (input2.resume) throw new UsageError(PAIR_RESUME_MESSAGE);
-  const { api, log } = deps;
+async function orderOf(deps, dataset, seed) {
+  const keys = [];
+  for await (const c of paged(
+    (cursor) => deps.api.listCases(dataset.id, dataset.version, cursor),
+    (a) => a.cases
+  ))
+    keys.push(c.key);
+  return alternateOrder(seed, keys);
+}
+async function openPair(input2, deps) {
+  const { api } = deps;
   const { project } = input2;
   if (!input2.dataset) throw new UsageError("--dataset is required");
   const { dataset, scorers } = await newRunParts(api, project, input2.dataset, input2.scorers, deps.checkScorers);
@@ -3597,13 +3889,7 @@ async function runPairedEvaluation(input2, deps) {
   let order;
   let candidateRun;
   try {
-    const keys = [];
-    for await (const c of paged(
-      (cursor) => api.listCases(dataset.id, dataset.version, cursor),
-      (a) => a.cases
-    ))
-      keys.push(c.key);
-    order = alternateOrder(runPair.seed, keys);
+    order = await orderOf(deps, dataset, runPair.seed);
     candidateRun = await make("candidate", name, deps.git);
   } catch (e) {
     await api.finishRun(baselineRun.id, "failed").catch(() => void 0);
@@ -3612,18 +3898,87 @@ async function runPairedEvaluation(input2, deps) {
 The pair's baseline run ${baselineRun.id} is marked failed: start a new pair.`;
     throw e;
   }
-  const runs = { baseline: baselineRun, candidate: candidateRun };
+  return {
+    record: recordOf("candidate"),
+    runs: { baseline: baselineRun, candidate: candidateRun },
+    dataset,
+    scorers: { baseline: scorers, candidate: scorers },
+    order,
+    trials,
+    completed: { baseline: /* @__PURE__ */ new Set(), candidate: /* @__PURE__ */ new Set() }
+  };
+}
+async function resumePair(input2, deps) {
+  const { api, log } = deps;
+  const { project } = input2;
+  const detail = await api.getRun(input2.resume);
+  const record = runPairOf(detail.metadata);
+  if (!record) throw new UsageError(notAPairMessage(detail.id));
+  if (detail.status === "failed")
+    throw new UsageError(
+      `run ${detail.id} is the ${record.role} of pair ${record.id}, and it is marked failed (a failed run can't be resumed): start a new pair`
+    );
+  refuseOtherDataset(input2.dataset, detail);
+  const runs = await findRunPair(api, project, detail, record);
+  const dataset = await findDataset(api, project, { name: detail.dataset.id, version: detail.dataset.version });
+  const scorers = {
+    baseline: await resumedScorers(api, project, runs.baseline, input2.scorers, deps.checkScorers),
+    candidate: await resumedScorers(api, project, runs.candidate, input2.scorers, deps.checkScorers)
+  };
+  const completed = {
+    baseline: await completedPairs(api, runs.baseline.id),
+    candidate: await completedPairs(api, runs.candidate.id)
+  };
+  for (const role of ROLES)
+    if (runs[role].status === "finished")
+      log(`${role} run ${runs[role].name} is finished; running the outputs it is missing, if any`);
+  await warnResumedEnvironment(
+    input2,
+    deps,
+    ROLES.filter((role) => completed[role].size < dataset.caseCount * detail.trials).map((role) => ({
+      run: runs[role],
+      role
+    }))
+  );
+  return {
+    record: { ...record, role: "candidate" },
+    runs,
+    dataset,
+    scorers,
+    order: await orderOf(deps, dataset, record.seed),
+    trials: detail.trials,
+    completed
+  };
+}
+async function runPairedEvaluation(input2, deps) {
+  const { api, log } = deps;
+  const resuming = input2.resume !== void 0;
+  const open3 = resuming ? await resumePair(input2, deps) : await openPair(input2, deps);
+  const { runs, dataset, scorers, order, trials, completed } = open3;
+  const { project } = input2;
+  const runPair = open3.record;
   const workspace = deps.workspace === void 0 ? await api.workspacePublicId() : deps.workspace;
   const urls = {
     baseline: runUrl(deps.consoleUrl, project, runs.baseline.id, workspace),
     candidate: runUrl(deps.consoleUrl, project, runs.candidate.id, workspace)
   };
   const total = dataset.caseCount * trials;
+  if (resuming) {
+    const what = deps.commands ?? { baseline: "the baseline's command", candidate: "the candidate's command" };
+    for (const role of ROLES)
+      log(`resuming pair ${runPair.id}: the ${role} run ${runs[role].name} (${runs[role].id}) runs ${what[role]}`);
+  }
   for (const role of ROLES)
     log(`${role} run ${runs[role].name} (${runs[role].id}) of ${dataset.name}@${dataset.version}: ${urls[role]}`);
   const ab = [...order.values()].filter((o) => o === "AB").length;
   log(`pair ${runPair.id}: ${ab} cases run the baseline first, ${order.size - ab} the candidate first`);
-  const both = `baseline ${runs.baseline.id} (${urls.baseline}) and candidate ${runs.candidate.id} (${urls.candidate}). A pair can't be resumed yet: start a new pair.`;
+  const before = { baseline: completed.baseline.size, candidate: completed.candidate.size };
+  if (before.baseline + before.candidate > 0)
+    log(
+      `resuming: ${before.baseline} of ${total} baseline outputs and ${before.candidate} of ${total} candidate outputs were completed before`
+    );
+  const finishWith = deps.pairResumeHint?.(runs.candidate.id) ?? "resume the pair with either run's ID and both versions' commands, the baseline's and the candidate's";
+  const both = `baseline ${runs.baseline.id} (${urls.baseline}) and candidate ${runs.candidate.id} (${urls.candidate}). ` + (deps.pairStopNote ?? `To finish the pair: ${finishWith}`);
   const withUrl = async (url, p) => {
     try {
       return await p;
@@ -3632,6 +3987,15 @@ The pair's baseline run ${baselineRun.id} is marked failed: start a new pair.`;
       throw e;
     }
   };
+  if (resuming)
+    for (const role of ROLES) {
+      const journal = journalPath(deps.cwd, runs[role].id);
+      const resent = await withUrl(
+        urls[role],
+        resendJournal(api, runs[role].id, journal, completed[role], scorers[role])
+      );
+      if (resent > 0) log(`${role}: sent ${resent} scores again that were kept before their upload was cut off`);
+    }
   const controller2 = new AbortController();
   const stopAll = () => controller2.abort();
   deps.signal?.addEventListener("abort", stopAll, { once: true });
@@ -3656,29 +4020,34 @@ The pair's baseline run ${baselineRun.id} is marked failed: start a new pair.`;
     ])
   );
   const tallies = {
-    baseline: createTally(log, total, 0, batchers.baseline, "baseline: "),
-    candidate: createTally(log, total, 0, batchers.candidate, "candidate: ")
+    baseline: createTally(log, total - before.baseline, before.baseline, batchers.baseline, "baseline: "),
+    candidate: createTally(log, total - before.candidate, before.candidate, batchers.candidate, "candidate: ")
   };
   deps.onStart?.();
   async function* pairCases() {
     async function* reserved(group) {
-      const pairs = group.flatMap((c) => Array.from({ length: trials }, (_, i) => ({ caseKey: c.key, trial: i + 1 })));
-      const ids = { baseline: await reserveOutputs(api, runs.baseline.id, pairs), candidate: [] };
-      ids.candidate = await reserveOutputs(api, runs.candidate.id, pairs);
-      for (const [n, c] of group.entries()) {
-        const jobsOf = (role) => Array.from({ length: trials }, (_, i) => ({
-          caseKey: c.key,
-          trial: i + 1,
-          input: c.input,
-          expected: c.expected,
-          metadata: c.metadata,
-          outputId: ids[role][n * trials + i]
-        }));
-        yield {
-          caseKey: c.key,
-          order: order.get(c.key),
-          jobs: { baseline: jobsOf("baseline"), candidate: jobsOf("candidate") }
-        };
+      const missing = (role) => group.flatMap(
+        (c) => Array.from({ length: trials }, (_, i) => ({ caseKey: c.key, trial: i + 1 })).filter(
+          (p) => !completed[role].has(pairKey(p.caseKey, p.trial))
+        )
+      );
+      const ids = { baseline: /* @__PURE__ */ new Map(), candidate: /* @__PURE__ */ new Map() };
+      for (const role of ROLES) {
+        const pairs = missing(role);
+        if (pairs.length === 0) continue;
+        const reservedIds = await reserveOutputs(api, runs[role].id, pairs);
+        for (const [n, p] of pairs.entries()) ids[role].set(pairKey(p.caseKey, p.trial), reservedIds[n]);
+      }
+      for (const c of group) {
+        const jobsOf = (role) => Array.from({ length: trials }, (_, i) => {
+          const outputId = ids[role].get(pairKey(c.key, i + 1));
+          return outputId === void 0 ? null : { caseKey: c.key, trial: i + 1, input: c.input, expected: c.expected, metadata: c.metadata, outputId };
+        });
+        const jobs = { baseline: jobsOf("baseline"), candidate: jobsOf("candidate") };
+        if (jobs.baseline.every((j) => j === null) && jobs.candidate.every((j) => j === null)) continue;
+        const split = /* @__PURE__ */ new Set();
+        for (let t = 0; t < trials; t++) if (jobs.baseline[t] === null !== (jobs.candidate[t] === null)) split.add(t);
+        yield { caseKey: c.key, order: order.get(c.key), jobs, split };
       }
     }
     let seen = 0;
@@ -3704,14 +4073,24 @@ The pair's baseline run ${baselineRun.id} is marked failed: start a new pair.`;
       throw new FormylError(`${dataset.name}@${dataset.version} lost cases after the pair was ordered`);
   }
   const stopped = () => controller2.signal.aborted || fatal !== void 0;
+  const rejoined = /* @__PURE__ */ new Set();
   const runCase = async (c) => {
     const [first, second] = c.order === "AB" ? ROLES : ["candidate", "baseline"];
     for (let t = 0; t < trials; t++)
       for (const role of [first, second]) {
-        if (stopped()) return;
         const job = c.jobs[role][t];
-        const done = await deps.execute(job, { run: runs[role], scorers, signal: controller2.signal, role });
-        if (done) tallies[role].add(job, done);
+        if (job === null || job === void 0) continue;
+        if (stopped()) return;
+        const done = await deps.execute(job, {
+          run: runs[role],
+          scorers: scorers[role],
+          signal: controller2.signal,
+          role
+        });
+        if (done) {
+          tallies[role].add(job, done);
+          if (c.split.has(t)) rejoined.add(c.caseKey);
+        }
       }
   };
   const iterator = pairCases();
@@ -3737,6 +4116,7 @@ The pair's baseline run ${baselineRun.id} is marked failed: start a new pair.`;
     } catch (e) {
       fatal ??= e;
     }
+  if (rejoined.size > 0) log(splitCasesLine(rejoined.size));
   if (fatal) {
     const e = new FormylError(`${fatal.message}
 Both runs stay running with the outputs they have: ${both}`);
@@ -3748,7 +4128,7 @@ Both runs stay running with the outputs they have: ${both}`);
     url: urls[role],
     workspace,
     dataset,
-    scorers,
+    scorers: scorers[role],
     counts: tallies[role].counts,
     problems: tallies[role].problems(),
     interrupted
@@ -3767,6 +4147,12 @@ Both runs stay running with the outputs they have: ${both}`);
     candidate: await withUrl(urls.candidate, api.finishRun(runs.candidate.id, "finished"))
   };
   for (const role of ROLES) await rm2(journals[role], { force: true });
+  if (resuming)
+    for (const role of ROLES) {
+      const named2 = scorers[role].filter((s) => s.kind === "upload" && isNamed(s, input2.scorers));
+      for (const c of await withUrl(urls[role], missingScores(api, runs[role].id, named2)))
+        if (c.missing > 0) log(`${role}: ${c.scorer.name}: ${c.missing} of the run's ${c.ok} ok outputs have no score`);
+    }
   return {
     baseline: resultOf("baseline", finished.baseline),
     candidate: resultOf("candidate", finished.candidate),
@@ -4012,6 +4398,10 @@ ${stderr}` : head;
   if (r.stdoutOver) error = `stdout is over ${OUTPUT_LIMIT_BYTES / 1024} KiB, api's limit for an outcome; not kept`;
   return completedOutput(job, { outcome: outcome2, error, metrics, startedAt: r.startedAt, finishedAt: r.finishedAt }, "stdout");
 }
+function pairResumeCommand(project, runId, against, command) {
+  const baseline = against ? shellWord(against.join(" ")) : "'<the baseline command>'";
+  return `formyl eval --project ${project} --resume ${runId} --against-cmd ${baseline} -- ${command.map(shellWord).join(" ")}`;
+}
 async function runEval(input2, deps) {
   if (input2.concurrency < 1) throw new UsageError("--concurrency must be at least 1");
   await checkCommand(input2.command, deps.env, deps.cwd);
@@ -4028,8 +4418,9 @@ async function runEval(input2, deps) {
     log: deps.log,
     ...deps.signal ? { signal: deps.signal } : {},
     ...deps.batch ? { batch: deps.batch } : {},
-    // A pair can't be resumed; the hint is for the run on its own.
     resumeHint: (runId) => `formyl eval --project ${input2.project} --resume ${runId} -- ${command.join(" ")}`,
+    // A pair is resumed with both commands (#583); resuming one of its runs alone names the baseline's as a blank.
+    pairResumeHint: (runId) => pairResumeCommand(input2.project, runId, against?.command, command),
     source: /^(true|1)$/i.test(deps.env.CI ?? "") ? "ci" : "cli",
     onStart: () => {
       const bad = badResourceAttributes(deps.env.OTEL_RESOURCE_ATTRIBUTES);
@@ -4089,7 +4480,15 @@ async function runEval(input2, deps) {
         ...engineInput,
         against: { ...against.name ? { name: against.name } : {}, ...against.git ? { git: against.git } : {} }
       },
-      { ...base, execute }
+      {
+        ...base,
+        execute,
+        commands: {
+          baseline: `--against-cmd ${shellWord(against.command.join(" "))}`,
+          candidate: `the command after --: ${command.map(shellWord).join(" ")}`
+        },
+        ...deps.pairStopNote ? { pairStopNote: deps.pairStopNote } : {}
+      }
     );
   return runEvaluation(engineInput, {
     ...base,
@@ -4931,7 +5330,7 @@ function statusFor(check, targetUrl) {
 }
 
 // src/version.ts
-var VERSION2 = "0.5.0";
+var VERSION2 = "0.6.0";
 
 // src/workflow.ts
 import { randomUUID as randomUUID3 } from "node:crypto";
@@ -5242,7 +5641,9 @@ async function evaluate(ctx) {
       consoleUrl: ctx.consoleUrl,
       client: { name: "action", version: VERSION2 },
       log: wf.log,
-      ...signal ? { signal } : {}
+      ...signal ? { signal } : {},
+      // The baseline runs in a worktree of the base commit, gone once the job ends: the pair can't be resumed from here.
+      pairStopNote: "Running the job again starts a new pair."
     };
     if (base) {
       wf.log(`running the base commit ${base.sha.slice(0, 7)} and the change interleaved`);
@@ -5279,7 +5680,7 @@ async function evaluate(ctx) {
       );
     if (result.interrupted || paired.baseline.interrupted)
       throw new Interrupted(
-        `interrupted: the pair's runs ${result.url} and ${paired.baseline.url} stay running; a pair can't be resumed yet`
+        `interrupted: the pair's runs ${result.url} and ${paired.baseline.url} stay running; running the job again starts a new pair`
       );
   }
   if (result.interrupted)
