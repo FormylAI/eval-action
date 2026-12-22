@@ -216,6 +216,9 @@ limits:
   - metric: output_tokens # a range: both ends inside it (gray at best here, as a metric)
     max_increase: 40
     max_decrease: 40 # beside max_increase; max_gain goes beside max_loss
+  - metric: latency_ms # a share past a threshold (public API 1.63.0): it can be proven, a mean can't
+    over: 5000 # or under; a finite number in the metric's units, strictly past it
+    max_increase: 0.02 # 2 points more cases over 5000; below 1
 exceptions:
   - scorer: tone
     allow: worse # not_proven, worse or missing: what it lets pass
@@ -262,6 +265,30 @@ accuracy: limit not proven. At worst −2.2 points against a limit of −2 (esti
 `.formyl/`, or git won't see the policy file.
 
 The file's keys, and the part of YAML it reads: [Evaluations](https://formyl.ai/docs/evaluations.md).
+
+## Stopping early: `budget`
+
+With limits in `.formyl/policy.yml` and a baseline, the `budget` input stops the run as soon as its answer is clear, never running
+more cases than the budget. The run is compared with its baseline after each quarter of the budget (at 100, 200, 300
+and 400 cases for 400), and stops green once every limit is proven, or red once a named or limited score, or
+`agent_error_rate`, is clearly worse; otherwise it runs on. Looking four times would make a limit easier to prove by
+chance, so the three early looks judge at 99.73% instead of 95%, and the last at 95.24%: the Haybittle–Peto rule
+(Haybittle, 1971; Peto et al., 1976), on the limit bound. A stopped run's check is that look's, and its lines say so:
+
+```
+accuracy: within your limit, stopped early at 200 of 400 cases. At worst −4.1 points against a limit of −6.5, on the limit bound at 99.7%, stricter because it stopped early.
+```
+
+- A named scorer without a limit, or a limit on a score with no known range, lets a run stop only red: it runs to its
+  budget otherwise, and says why once.
+- The budget is cut to the dataset (150 cases and a budget of 400 is a budget of 150). A dataset under 40 cases runs
+  whole, as without it.
+- Without a limit to stop on, the check is red before anything runs: `budget needs a limit in .formyl/policy.yml to stop on.`
+- The Action never resumes a run: running the job again starts a new one.
+- Each look waits for formyl's check and judge scores of the cases run so far, which are scored as they're written: a
+  run cut off and never finished has had its written outputs scored and its judge calls paid for all the same.
+
+On a pull request the base commit's limits decide, as for the check, and each look compares with the run of `main` the first look found.
 
 ## Accepting a result: the `formyl: accept` label
 
@@ -368,6 +395,7 @@ own.
 | `api-key` | (required) | A formyl API key with the `read` and `write` scopes, from a secret. `FORMYL_API_KEY` in the step's `env` works too. |
 | `scorers` | none | The run's scorers, by name or ID, one a line or separated by commas: your own, formyl's checks, or judges (below). A `worse` verdict for one fails the check. A scorer limited in `.formyl/policy.yml` is judged whether it's named here or not. |
 | `trials` | `1` | How many times each case is run. |
+| `budget` | none | Stop early when the answer is clear, never running more than this many cases (40 to 1,000,000). It needs a limit in `.formyl/policy.yml` (below). |
 | `baseline` | `main` | `main` or `rerun` (below). |
 | `require-baseline` | `false` | Fail when there is no baseline to compare with (without it, the check is gray). |
 | `allow-uncompared` | `false` | Pass, with a note, a named scorer the gate can't judge (below). Never a limited one. |

@@ -36,6 +36,14 @@ inputs:
     description: How many times each case is run.
     required: false
     default: "1"
+  budget:
+    description: >-
+      Stop early when the answer is clear, never running more than this many cases (40 to 1,000,000): the run is
+      compared with its baseline after each quarter, and stops once every limit in .formyl/policy.yml is proven, or once
+      a named or limited score, or agent_error_rate, is clearly worse. It needs a limit to stop on. Empty runs every
+      case.
+    required: false
+    default: ""
   baseline:
     description: >-
       `main`: the default branch's newest finished run of the same dataset version. `rerun`: run the same command on
