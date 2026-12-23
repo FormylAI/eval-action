@@ -176,8 +176,588 @@ function normalQuantile(p) {
 }
 var Z_GATE = normalQuantile(1 - (1 - GATE_LEVEL) / 2);
 
-// ../../packages/eval-core/src/decide.ts
-import { createHash as createHash3 } from "node:crypto";
+// ../../packages/eval-core/src/acceptances.ts
+import { createHash as createHash2 } from "node:crypto";
+
+// ../../packages/eval-core/src/errors.ts
+var EXIT = { ok: 0, gate: 1, usage: 2, failed: 3, waiting: 4, unreplayable: 4, interrupted: 130 };
+var UsageError = class extends Error {
+  exitCode = EXIT.usage;
+  name = "UsageError";
+};
+var FormylError = class extends Error {
+  exitCode = EXIT.failed;
+  name = "FormylError";
+  runUrl;
+  /** The run's ID, set with `runUrl`: a caller that records the decision on the run needs the ID, not the link. */
+  runId;
+  /**
+   * Set when the API didn't answer at all: no connection, or no answer within a try's deadline (`timedOut`). `sent` is
+   * false when the request certainly never left (the connection refused, the host not found), so nothing was done;
+   * otherwise it may have reached the API, which may have done it. Still a FormylError, by class and name.
+   */
+  unreachable;
+  /** Which of a pair's runs `runId` is (#337: a decision record is the candidate's); unset outside a pair. */
+  runRole;
+  /**
+   * The decision record made of this failure on the run (#337: an execution error recorded once the run exists), for
+   * the CLI's --json error object; unset when none was made.
+   */
+  record;
+};
+var ScoresLate = class extends FormylError {
+};
+var ComparisonFailed = class extends FormylError {
+};
+var Interrupted = class extends FormylError {
+  exitCode = EXIT.interrupted;
+  name = "Interrupted";
+};
+
+// ../../packages/eval-core/src/policy-yaml.ts
+var PolicyError = class extends Error {
+  name = "PolicyError";
+  path;
+  line;
+  constructor(path, line, problem) {
+    super(line === null ? `${path}: ${problem}` : `${path} line ${line}: ${problem}`);
+    this.path = path;
+    this.line = line;
+  }
+};
+var MAX_BYTES = 65536;
+var MAX_NESTING = 16;
+var TOO_LARGE = `larger than 64 KiB (${MAX_BYTES} bytes); a policy file is at most that`;
+function keySegment(key) {
+  let plain = key !== "";
+  for (const c of key) if (c === "." || c === "[" || c === "]" || c === '"' || c === "\\") plain = false;
+  if (plain) return key;
+  let out = '"';
+  for (const c of key) out += c === '"' || c === "\\" ? `\\${c}` : c;
+  return `${out}"`;
+}
+var keyPath = (parent, key) => parent === "" ? keySegment(key) : `${parent}.${keySegment(key)}`;
+var itemPath = (parent, index) => `${parent}[${index}]`;
+var at = (kp) => kp === "" ? "" : `${kp}: `;
+var JSON_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
+var HEX4 = /^[0-9a-fA-F]{4}$/;
+var NULLS = /* @__PURE__ */ new Set(["null", "Null", "NULL", "~"]);
+function spacesAt(s, from = 0) {
+  let i = from;
+  while (s[i] === " ") i++;
+  return i - from;
+}
+function trimEndSpaces(s) {
+  let end = s.length;
+  while (end > 0 && s[end - 1] === " ") end--;
+  return s.slice(0, end);
+}
+var isItem = (text) => text === "-" || text.startsWith("- ") || text.startsWith("-	");
+var isMarker = (content) => (content.startsWith("---") || content.startsWith("...")) && (content.length === 3 || content[3] === " ");
+function refusedChar(code2) {
+  return code2 < 32 && code2 !== 9 && code2 !== 10 || code2 >= 127 && code2 <= 159 || code2 === 65279;
+}
+var codePoint = (code2) => `U+${code2.toString(16).toUpperCase().padStart(4, "0")}`;
+function parseYamlSubset(text, path) {
+  const where2 = /* @__PURE__ */ new Map();
+  const lineOf = (kp) => where2.get(kp) ?? null;
+  const fail = (no, problem) => {
+    throw new PolicyError(path, no, problem);
+  };
+  if (new TextEncoder().encode(text).length > MAX_BYTES) throw new PolicyError(path, null, TOO_LARGE);
+  const lines = [];
+  const body = (text.startsWith("\uFEFF") ? text.slice(1) : text).split("\r\n").join("\n");
+  let started = false;
+  for (const [index, line] of body.split("\n").entries()) {
+    const no = index + 1;
+    for (let c = 0; c < line.length; c++) {
+      const code2 = line.charCodeAt(c);
+      if (code2 === 65279) fail(no, "a byte order mark (U+FEFF) after the start of the file");
+      if (refusedChar(code2))
+        fail(no, `a control character (${codePoint(code2)}); write it as an escape in double quotes`);
+    }
+    let lead = 0;
+    while (line[lead] === " " || line[lead] === "	") lead++;
+    if (lead === line.length) continue;
+    if (line.slice(0, lead).includes("	")) fail(no, "a tab in the indentation; indent with spaces");
+    const content = line.slice(lead);
+    if (content.startsWith("#")) continue;
+    if (lead === 0 && isMarker(content)) {
+      const rest = content.slice(3 + spacesAt(content, 3));
+      if (!started && content.startsWith("---") && (rest === "" || rest.startsWith("#"))) {
+        started = true;
+        if (lines.length === 0) continue;
+      }
+      fail(no, "a document marker (--- or ...) after the start; the policy file is one document");
+    }
+    lines.push({ no, indent: lead, text: content });
+  }
+  function quoted(text2, kp, no) {
+    if (text2[0] === "'") {
+      const parts = [];
+      for (let i2 = 1; i2 < text2.length; i2++) {
+        if (text2[i2] !== "'") parts.push(text2[i2]);
+        else if (text2[i2 + 1] === "'") {
+          parts.push("'");
+          i2++;
+        } else return { value: parts.join(""), end: i2 + 1 };
+      }
+      return fail(no, `${at(kp)}a quoted value must end on its line`);
+    }
+    for (let i2 = 1; i2 < text2.length; i2++) {
+      const c = text2[i2];
+      if (c === '"') return { value: JSON.parse(text2.slice(0, i2 + 1)), end: i2 + 1 };
+      if (c < " ") fail(no, `${at(kp)}a control character in a double-quoted value; write it as an escape, such as \\t`);
+      if (c === "\\") {
+        const e = text2[i2 + 1];
+        if (e === void 0) break;
+        if (e === "u") {
+          if (!HEX4.test(text2.slice(i2 + 2, i2 + 6))) fail(no, `${at(kp)}\\u needs four hex digits`);
+          i2 += 5;
+        } else if ('"\\/bfnrt'.includes(e)) i2++;
+        else fail(no, `${at(kp)}"\\${e}" isn't one of JSON's escapes`);
+      }
+    }
+    return fail(no, `${at(kp)}a quoted value must end on its line`);
+  }
+  function afterQuoted(rest, kp, no) {
+    const spaces = spacesAt(rest);
+    if (spaces === rest.length || spaces > 0 && rest[spaces] === "#") return;
+    let blank = 0;
+    while (rest[blank] === " " || rest[blank] === "	") blank++;
+    if (rest.slice(0, blank).includes("	")) fail(no, "a tab outside quotes; use spaces");
+    fail(no, `${at(kp)}text after a quoted value`);
+  }
+  function checkStart(plain, kp, no) {
+    const c = plain[0];
+    const spaced = plain.length === 1 || plain[1] === " ";
+    if (c === "&") fail(no, `${at(kp)}anchors (&) aren't supported`);
+    if (c === "*") fail(no, `${at(kp)}aliases (*) aren't supported`);
+    if (c === "!") fail(no, `${at(kp)}tags (!) aren't supported`);
+    if (c === "[" || c === "{")
+      fail(no, `${at(kp)}flow collections ([ ] and { }) aren't supported; use a block list or map`);
+    if (c === "|" || c === ">")
+      fail(no, `${at(kp)}block scalars (| and >) aren't supported; keep the value on one line`);
+    if (c === "?" && spaced) fail(no, `${at(kp)}complex keys (?) aren't supported`);
+    if (c === "-" && spaced) fail(no, `${at(kp)}a list must start on a line of its own`);
+    if ("%@`,]}".includes(c)) fail(no, `${at(kp)}a plain value can't start with "${c}"; quote it`);
+  }
+  function inline(text2, kp, no) {
+    const rest = text2.slice(spacesAt(text2));
+    if (rest === "" || rest.startsWith("#")) return { scalar: false };
+    if (rest[0] === '"' || rest[0] === "'") {
+      const q = quoted(rest, kp, no);
+      afterQuoted(rest.slice(q.end), kp, no);
+      return { scalar: true, value: q.value };
+    }
+    const comment2 = rest.indexOf(" #");
+    const plain = trimEndSpaces(comment2 === -1 ? rest : rest.slice(0, comment2));
+    if (plain.includes("	")) fail(no, "a tab outside quotes; use spaces");
+    checkStart(plain, kp, no);
+    if (NULLS.has(plain)) fail(no, `${at(kp)}${plain} reads as no value; quote it for the text, or leave the key out`);
+    if (plain.includes(": ") || plain.endsWith(":"))
+      fail(no, `${at(kp)}a plain value can't hold ": " or end in ":"; quote it`);
+    if (plain === "true") return { scalar: true, value: true };
+    if (plain === "false") return { scalar: true, value: false };
+    if (JSON_NUMBER.test(plain)) {
+      const n = Number(plain);
+      if (!Number.isFinite(n)) fail(no, `${at(kp)}a number too large to hold`);
+      return { scalar: true, value: n === 0 ? 0 : n };
+    }
+    return { scalar: true, value: plain };
+  }
+  function splitKey(text2, no) {
+    if (text2[0] === '"' || text2[0] === "'") {
+      let q;
+      try {
+        q = quoted(text2, "", no);
+      } catch {
+        return null;
+      }
+      const colon = q.end + spacesAt(text2, q.end);
+      if (text2[colon] === ":" && (colon + 1 === text2.length || text2[colon + 1] === " "))
+        return { key: q.value, rest: text2.slice(colon + 1) };
+      return null;
+    }
+    for (let i2 = 0; i2 < text2.length; i2++) {
+      if (text2[i2] === "#" && i2 > 0 && text2[i2 - 1] === " ") return null;
+      if (text2[i2] === ":" && (i2 + 1 === text2.length || text2[i2 + 1] === " "))
+        return { key: trimEndSpaces(text2.slice(0, i2)), rest: text2.slice(i2 + 1) };
+    }
+    return null;
+  }
+  let i = 0;
+  function node(indent, kp, depth) {
+    return isItem(lines[i].text) ? list2(indent, kp, false, depth) : map(indent, kp, depth);
+  }
+  function enter(depth) {
+    if (depth > MAX_NESTING) fail(lines[i].no, `nested deeper than ${MAX_NESTING} levels`);
+  }
+  function map(n, kp, depth) {
+    enter(depth);
+    const out = {};
+    let inlineOf = null;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.indent < n) break;
+      if (line.indent > n)
+        fail(
+          line.no,
+          inlineOf === null ? "unexpected indentation" : `${inlineOf}: a continued line; a value must fit on one line`
+        );
+      if (isItem(line.text)) fail(line.no, "a list item among keys");
+      const quotedKey = line.text[0] === '"' || line.text[0] === "'";
+      const split = splitKey(line.text, line.no);
+      if (split === null) {
+        if (quotedKey) {
+          const q = quoted(line.text, "", line.no);
+          if (line.text[q.end + spacesAt(line.text, q.end)] === ":") fail(line.no, 'expected ": " after a quoted key');
+        } else if (line.text.includes("	")) fail(line.no, "a tab outside quotes; use spaces");
+        fail(line.no, 'expected "key: value" here');
+      }
+      const { key, rest } = split;
+      if (!quotedKey) {
+        if (key === "") fail(line.no, "a key can't be empty");
+        if (key.includes("	")) fail(line.no, "a tab outside quotes; use spaces");
+        checkStart(key, "", line.no);
+      }
+      const ckp = keyPath(kp, key);
+      if (Object.hasOwn(out, key)) fail(line.no, `${ckp}: duplicate key (the first is on line ${where2.get(ckp)})`);
+      where2.set(ckp, line.no);
+      i++;
+      const v = inline(rest, ckp, line.no);
+      let value2;
+      if (v.scalar) {
+        value2 = v.value;
+        inlineOf = ckp;
+      } else {
+        const next = lines[i];
+        if (next !== void 0 && next.indent > n) value2 = node(next.indent, ckp, depth + 1);
+        else if (next !== void 0 && next.indent === n && isItem(next.text)) value2 = list2(n, ckp, true, depth + 1);
+        else fail(line.no, `${ckp}: no value, and no indented block under it`);
+        inlineOf = null;
+      }
+      Object.defineProperty(out, key, { value: value2, enumerable: true, writable: true, configurable: true });
+    }
+    return out;
+  }
+  function list2(n, kp, atKeyIndent, depth) {
+    enter(depth);
+    const out = [];
+    let inlineOf = null;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.indent < n) break;
+      if (line.indent > n)
+        fail(
+          line.no,
+          inlineOf === null ? "unexpected indentation" : `${inlineOf}: a continued line; a value must fit on one line`
+        );
+      if (!isItem(line.text)) {
+        if (atKeyIndent) break;
+        fail(line.no, "expected a list item here");
+      }
+      const ikp = itemPath(kp, out.length);
+      where2.set(ikp, line.no);
+      const spaces = spacesAt(line.text, 1);
+      const content = line.text.slice(1 + spaces);
+      if (content.startsWith("	")) fail(line.no, "a tab outside quotes; use spaces");
+      if (content === "" || content.startsWith("#")) {
+        i++;
+        const next = lines[i];
+        if (next === void 0 || next.indent <= n) fail(line.no, `${ikp}: no value, and no indented block under it`);
+        out.push(node(next.indent, ikp, depth + 1));
+        inlineOf = null;
+      } else if (isItem(content) || splitKey(content, line.no) !== null) {
+        const column = n + 1 + spaces;
+        lines[i] = { no: line.no, indent: column, text: content };
+        out.push(node(column, ikp, depth + 1));
+        inlineOf = null;
+      } else {
+        i++;
+        out.push(inline(content, ikp, line.no).value);
+        inlineOf = ikp;
+      }
+    }
+    return out;
+  }
+  const first = lines[0];
+  if (first === void 0) return { value: null, lineOf };
+  where2.set("", first.no);
+  let value;
+  if (!isItem(first.text) && splitKey(first.text, first.no) === null) {
+    i = 1;
+    value = inline(first.text, "", first.no).value;
+    if (i < lines.length) fail(lines[i].no, "a continued line; a value must fit on one line");
+  } else {
+    value = node(first.indent, "", 1);
+    if (i < lines.length) fail(lines[i].no, "unexpected indentation");
+  }
+  return { value, lineOf };
+}
+
+// ../../packages/eval-core/src/policy-rules.ts
+var POLICY_FILE = ".formyl/policy.yml";
+var EXCEPTION_MAX_DAYS = 90;
+var ALLOWS = ["not_proven", "worse", "missing"];
+var ROOT_KEYS = ["version", "mode", "limits", "exceptions"];
+var LIMIT_KEYS = ["scorer", "metric", "over", "under", "max_loss", "max_increase", "max_gain", "max_decrease"];
+var EXCEPTION_KEYS = ["scorer", "metric", "over", "under", "allow", "reason", "expires"];
+var AGENT_ERROR_RATE = "agent_error_rate";
+var SHARES_LIMIT = 8;
+var shareOf = (t) => {
+  if (!("metric" in t)) return null;
+  if (t.over !== void 0) return { side: "over", threshold: t.over };
+  if (t.under !== void 0) return { side: "under", threshold: t.under };
+  return null;
+};
+var targetName = (t) => {
+  if ("scorer" in t) return t.scorer;
+  const share = shareOf(t);
+  return share === null ? t.metric : `${t.metric} ${share.side} ${String(share.threshold)}`;
+};
+var isMap = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+var has = (m, key) => Object.hasOwn(m, key);
+function kind(v) {
+  if (v === null) return "no value";
+  if (typeof v === "string") return "text";
+  if (typeof v === "number") return "a number";
+  if (typeof v === "boolean") return "true or false";
+  if (Array.isArray(v)) return "a list";
+  return "a map";
+}
+function isBlank(s) {
+  for (const c of s) if (c !== " " && c !== "	" && c !== "\n" && c !== "\r") return false;
+  return true;
+}
+var DATE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/;
+function isDate(s) {
+  const m = DATE.exec(s);
+  if (!m) return false;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+  return y >= 1 && days !== void 0 && d >= 1 && d <= days;
+}
+var describeTarget = (t) => {
+  if ("scorer" in t) return `scorer "${t.scorer}"`;
+  return shareOf(t) === null ? `metric "${t.metric}"` : targetName(t);
+};
+var sameTarget = (a, b) => {
+  if ("scorer" in a) return "scorer" in b && a.scorer === b.scorer;
+  if (!("metric" in b) || a.metric !== b.metric) return false;
+  const [x, y] = [shareOf(a), shareOf(b)];
+  return x === null || y === null ? x === y : x.side === y.side && x.threshold === y.threshold;
+};
+function validatePolicy(raw, path, lineOf = () => null) {
+  const fail = (kp, problem) => {
+    throw new PolicyError(path, lineOf(kp), problem);
+  };
+  const checkKeys = (m, kp, known, takes) => {
+    const unknown = Object.keys(m).filter((k) => !known.includes(k)).map((k) => ({ k, line: lineOf(keyPath(kp, k)) ?? Number.POSITIVE_INFINITY })).sort((a, b) => a.line - b.line)[0];
+    if (unknown) fail(keyPath(kp, unknown.k), `${keyPath(kp, unknown.k)} is an unknown key; ${takes}`);
+  };
+  const text = (m, kp, key) => {
+    const v = m[key];
+    const at2 = keyPath(kp, key);
+    if (typeof v !== "string") return fail(at2, `${at2} must be text, not ${kind(v)}`);
+    if (isBlank(v)) return fail(at2, `${at2} must not be blank`);
+    return v;
+  };
+  const target = (m, kp) => {
+    if (has(m, "scorer") && has(m, "metric")) fail(kp, `${kp} names both a scorer and a metric; name one`);
+    if (has(m, "scorer")) return { scorer: text(m, kp, "scorer") };
+    if (has(m, "metric")) return { metric: text(m, kp, "metric") };
+    return fail(kp, `${kp} names no scorer or metric`);
+  };
+  const withShare = (m, kp, t, isLimit) => {
+    if (has(m, "over") && has(m, "under")) fail(kp, `${kp} has both over and under; give one`);
+    const side = has(m, "over") ? "over" : has(m, "under") ? "under" : null;
+    if (side === null) return t;
+    const at2 = `${kp}.${side}`;
+    if ("scorer" in t)
+      return fail(at2, `${at2}: over and under take a metric; a number scorer's limit is on its mean, so give it a scale`);
+    const v = m[side];
+    if (typeof v !== "number") return fail(at2, `${at2} must be a number, not ${kind(v)}`);
+    if (!Number.isFinite(v)) fail(at2, `${at2} must be a finite number`);
+    if (isLimit && has(m, "max_loss"))
+      fail(
+        `${kp}.max_loss`,
+        `${kp}.max_loss: a share past a threshold takes max_increase: more cases past it is always worse`
+      );
+    if (t.metric === AGENT_ERROR_RATE)
+      fail(at2, `${at2}: agent_error_rate is already a share (of failed trials); limit it with max_increase alone`);
+    return { metric: t.metric, [side]: v === 0 ? 0 : v };
+  };
+  const list2 = (key) => {
+    if (!has(root, key)) return [];
+    const v = root[key];
+    if (!Array.isArray(v)) return fail(key, `${key} must be a list`);
+    return v;
+  };
+  if (raw === null || raw === void 0) throw new PolicyError(path, null, "the file is empty; it needs version: 1");
+  if (!isMap(raw)) return fail("", `the file must hold keys, such as version: 1, not ${kind(raw)}`);
+  const root = raw;
+  checkKeys(root, "", ROOT_KEYS, "the file takes version, mode, limits and exceptions");
+  if (!has(root, "version")) fail("", "version is missing; the file needs version: 1");
+  if (root.version !== 1) fail("version", "version must be 1, the only version formyl reads");
+  const mode = has(root, "mode") ? root.mode : "enforce";
+  if (mode !== "enforce" && mode !== "warn") fail("mode", "mode must be enforce or warn");
+  const limits = [];
+  for (const [index, item] of list2("limits").entries()) {
+    const kp = `limits[${index}]`;
+    if (!isMap(item)) fail(kp, `${kp} must be a map, with scorer or metric, and max_loss or max_increase`);
+    const m = item;
+    checkKeys(m, kp, LIMIT_KEYS, "a limit takes scorer or metric, and max_loss or max_increase");
+    const t = withShare(m, kp, target(m, kp), true);
+    if (has(m, "max_loss") && has(m, "max_increase")) fail(kp, `${kp} has both max_loss and max_increase; give one`);
+    const key = has(m, "max_loss") ? "max_loss" : has(m, "max_increase") ? "max_increase" : null;
+    if (key === null) return fail(kp, `${kp} has no max_loss or max_increase`);
+    const bound = m[key];
+    if (typeof bound !== "number") fail(`${kp}.${key}`, `${kp}.${key} must be a number, not ${kind(bound)}`);
+    if (bound < 0) fail(`${kp}.${key}`, `${kp}.${key} must be 0 or more`);
+    const isShare = shareOf(t) !== null;
+    if (isShare && bound >= 1)
+      fail(
+        `${kp}.${key}`,
+        `${kp}.${key} must be below 1 for a share past a threshold: a share can't rise by 100 points or more`
+      );
+    if (has(m, "max_gain") && has(m, "max_decrease")) fail(kp, `${kp} has both max_gain and max_decrease; give one`);
+    if (has(m, "max_gain") && key !== "max_loss")
+      fail(kp, `${kp}: max_gain goes with max_loss; beside max_increase the second end is max_decrease`);
+    if (has(m, "max_decrease") && key !== "max_increase")
+      fail(kp, `${kp}: max_decrease goes with max_increase; beside max_loss the second end is max_gain`);
+    const second = key === "max_loss" ? "max_gain" : "max_decrease";
+    const end = has(m, second) ? m[second] : void 0;
+    if (end !== void 0) {
+      if (typeof end !== "number") fail(`${kp}.${second}`, `${kp}.${second} must be a number, not ${kind(end)}`);
+      if (bound === 0) fail(`${kp}.${key}`, `${kp}.${key} must be above 0 in a range`);
+      if (!(end > 0)) fail(`${kp}.${second}`, `${kp}.${second} must be above 0 in a range`);
+      if (isShare && end >= 1)
+        fail(
+          `${kp}.${second}`,
+          `${kp}.${second} must be below 1 for a share past a threshold: a share can't fall by 100 points or more`
+        );
+    }
+    const first = limits.findIndex((l) => sameTarget(l, t));
+    if (first !== -1) fail(kp, `${kp} is a second limit on ${describeTarget(t)}, after limits[${first}]`);
+    if (isShare && limits.filter((l) => shareOf(l) !== null).length === SHARES_LIMIT)
+      fail(kp, `${kp} is a ninth share past a threshold; a comparison takes at most 8, overs and unders together`);
+    const by = key === "max_loss" ? { maxLoss: bound, ...end === void 0 ? {} : { maxGain: end } } : { maxIncrease: bound, ...end === void 0 ? {} : { maxDecrease: end } };
+    limits.push({ ...t, ...by, line: lineOf(kp) });
+  }
+  const exceptions = [];
+  for (const [index, item] of list2("exceptions").entries()) {
+    const kp = `exceptions[${index}]`;
+    if (!isMap(item)) fail(kp, `${kp} must be a map, with scorer or metric, allow, reason and expires`);
+    const m = item;
+    checkKeys(m, kp, EXCEPTION_KEYS, "an exception takes scorer or metric, allow, reason and expires");
+    const t = withShare(m, kp, target(m, kp), false);
+    if (!has(m, "allow")) fail(kp, `${kp}.allow is missing`);
+    const allow = m.allow;
+    if (!ALLOWS.includes(allow)) fail(`${kp}.allow`, `${kp}.allow must be not_proven, worse or missing`);
+    if (!has(m, "reason")) fail(kp, `${kp}.reason is missing`);
+    const reason = text(m, kp, "reason");
+    if (!has(m, "expires")) fail(kp, `${kp}.expires is missing`);
+    const expires = m.expires;
+    if (typeof expires !== "string" || !isDate(expires))
+      fail(`${kp}.expires`, `${kp}.expires must be a date, YYYY-MM-DD`);
+    const first = exceptions.findIndex((e) => sameTarget(e, t) && e.allow === allow);
+    if (first !== -1)
+      fail(kp, `${kp} is a second exception allowing ${allow} for ${describeTarget(t)}, after exceptions[${first}]`);
+    exceptions.push({
+      ...t,
+      allow,
+      reason,
+      expires,
+      line: lineOf(kp)
+    });
+  }
+  return { version: 1, mode, limits, exceptions, path };
+}
+function parsePolicy(text, path) {
+  const { value, lineOf } = parseYamlSubset(text, path);
+  return validatePolicy(value, path, lineOf);
+}
+var DAY_MS = 864e5;
+var dayOf = (date) => Date.parse(`${date}T00:00:00Z`) / DAY_MS;
+function exceptionState(e, today) {
+  if (!isDate(today)) throw new Error(`today must be a date, YYYY-MM-DD, not "${today}"`);
+  if (!isDate(e.expires)) throw new Error(`an exception's expires must be a date, YYYY-MM-DD, not "${e.expires}"`);
+  const ahead = dayOf(e.expires) - dayOf(today);
+  if (ahead < 0) return "expired";
+  if (ahead > EXCEPTION_MAX_DAYS) return "too_long";
+  return "in_force";
+}
+
+// ../../packages/eval-core/src/acceptances.ts
+var GRAY_WORDS = {
+  accepted: "accepted by the label",
+  exception: "passed by an exception",
+  no_baseline: "no baseline",
+  warn_mode: "warn mode"
+};
+async function recordAcceptance(api, runId, d, q = {}) {
+  const made = acceptanceOf(d, {
+    runId,
+    ...q.pullRequest ? { pullRequest: q.pullRequest } : {},
+    ...q.baselineRunId ? { baselineRunId: q.baselineRunId } : {}
+  });
+  if (!made) return;
+  const log = q.log ?? (() => {
+  });
+  const unrecorded = `this result (gray: ${GRAY_WORDS[made.body.why] ?? made.body.why}) wasn't recorded on the run`;
+  let answer;
+  try {
+    answer = await api.createAcceptance(runId, made.body, made.idempotencyKey, q.signal);
+  } catch (e) {
+    if (!(e instanceof FormylError)) throw e;
+    log(`warning: ${unrecorded}: ${e.message}`);
+    return;
+  }
+  const body = answer.body ?? {};
+  const code2 = typeof body.error === "string" ? body.error : void 0;
+  if (answer.status === 404)
+    log(
+      `note: ${unrecorded}: api answered 404 ${code2 ?? "not_found"}; an api before public-api 1.38.0 doesn't record results that passed without proof`
+    );
+  else if (answer.status === 409)
+    log(
+      `warning: ${unrecorded}: it holds ${typeof body.limit === "number" ? body.limit : "the most"} acceptances, the most a run may (409 ${code2 ?? "too_many_acceptances"})`
+    );
+}
+var ACCEPTANCE_TEXT_LIMIT = 1e3;
+var ACCEPTANCE_FAILURES_LIMIT = 200;
+function capText(text) {
+  if (text.length <= ACCEPTANCE_TEXT_LIMIT) return text;
+  let end = ACCEPTANCE_TEXT_LIMIT - 1;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 55296 && last <= 56319) end--;
+  return `${text.slice(0, end)}\u2026`;
+}
+function acceptanceOf(d, q) {
+  if (d.colour !== "gray" || d.why === "not_provable") return null;
+  const why = d.why;
+  const first = d.excepted[0]?.exception;
+  const by = why === "accepted" ? { kind: "label", login: d.acceptedBy ?? "" } : why === "exception" ? { kind: "exception", path: d.policyPath ?? POLICY_FILE, line: first?.line ?? null } : null;
+  const failures = [...d.failures, ...d.excepted.map((x) => x.failure)].slice(0, ACCEPTANCE_FAILURES_LIMIT).map((f) => ({ ...f, text: capText(f.text) }));
+  const body = {
+    why,
+    by,
+    pullRequest: q.pullRequest ?? null,
+    baselineRunId: q.baselineRunId ?? null,
+    failures
+  };
+  const keyed = [
+    q.runId,
+    why,
+    q.pullRequest?.headSha ?? null,
+    by,
+    failures.map((f) => ({ target: f.target, kind: f.kind }))
+  ];
+  const idempotencyKey = createHash2("sha256").update(JSON.stringify(keyed), "utf8").digest("hex");
+  return { body, idempotencyKey };
+}
 
 // ../../node_modules/.pnpm/openapi-fetch@0.17.0/node_modules/openapi-fetch/dist/index.mjs
 var PATH_PARAM_RE = /\{[^{}]+\}/g;
@@ -665,28 +1245,6 @@ function createPublicClient(options = {}) {
   });
 }
 
-// ../../packages/eval-core/src/errors.ts
-var EXIT = { ok: 0, gate: 1, usage: 2, failed: 3, interrupted: 130 };
-var UsageError = class extends Error {
-  exitCode = EXIT.usage;
-  name = "UsageError";
-};
-var FormylError = class extends Error {
-  exitCode = EXIT.failed;
-  name = "FormylError";
-  runUrl;
-  /**
-   * Set when the API didn't answer at all: no connection, or no answer within a try's deadline (`timedOut`). `sent` is
-   * false when the request certainly never left (the connection refused, the host not found), so nothing was done;
-   * otherwise it may have reached the API, which may have done it. Still a FormylError, by class and name.
-   */
-  unreachable;
-};
-var Interrupted = class extends FormylError {
-  exitCode = EXIT.interrupted;
-  name = "Interrupted";
-};
-
 // ../../packages/eval-core/src/terminal.ts
 var UNSAFE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
 var hex4 = (unit) => unit.toString(16).padStart(4, "0");
@@ -936,6 +1494,8 @@ var ApiError = class extends FormylError {
     return typeof error === "string" ? error : void 0;
   }
 };
+var ComparisonRefused = class extends ApiError {
+};
 var NOT_SENT = /* @__PURE__ */ new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"]);
 function unreachable(message2, timedOut, sent) {
   const e = new FormylError(message2);
@@ -971,10 +1531,10 @@ function describeRefusal(what, status, body, unauthorized) {
   return `${what}: ${status} ${detail}`;
 }
 function createApi(options) {
-  const tries = options.retry?.tries ?? TRIES;
+  const apiTries = options.retry?.tries ?? TRIES;
   const maxWait = options.retry?.maxWaitMs ?? MAX_WAIT_MS;
-  const tryTimeout = options.retry?.tryTimeoutMs;
-  const budget = options.retry?.budgetMs;
+  const apiTryTimeout = options.retry?.tryTimeoutMs;
+  const apiBudget = options.retry?.budgetMs;
   const baseUrl = options.baseUrl.replace(/\/+$/, "");
   const sleep2 = options.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   const client = createPublicClient({
@@ -984,6 +1544,19 @@ function createApi(options) {
     // Bound late, so a replacement of globalThis.fetch is used.
     fetch: options.fetch ?? ((input2) => globalThis.fetch(input2))
   });
+  const sentUrls = /* @__PURE__ */ new WeakMap();
+  client.use({
+    onResponse({ request, response }) {
+      sentUrls.set(response, response.url || request.url);
+    }
+  });
+  const sentQuery = (response) => {
+    const query = {};
+    const url = sentUrls.get(response);
+    if (url === void 0) return query;
+    for (const [key, value] of new URL(url).searchParams) query[key] = [...query[key] ?? [], value];
+    return query;
+  };
   const pause = (ms, signal) => new Promise((resolve3) => {
     if (signal?.aborted) return resolve3();
     let timer;
@@ -997,6 +1570,9 @@ function createApi(options) {
     else timer = setTimeout(done, ms);
   });
   async function send(what, call, opts) {
+    const tries = opts.tries ?? apiTries;
+    const tryTimeout = opts.tryTimeoutMs ?? apiTryTimeout;
+    const budget = opts.budgetMs ?? apiBudget;
     const stopped = () => {
       if (opts.signal?.aborted) throw new Interrupted(`${what}: interrupted`);
     };
@@ -1051,6 +1627,7 @@ function createApi(options) {
     baseUrl,
     client,
     send,
+    sentQuery,
     sleep: sleep2,
     pause,
     /**
@@ -1143,12 +1720,49 @@ function createApi(options) {
      */
     createAcceptance: (runId, body, key, signal) => send(
       "recording the result on the run",
-      () => client.POST("/v1/runs/{runId}/acceptances", {
+      (signal2) => client.POST("/v1/runs/{runId}/acceptances", {
         params: { path: { runId }, header: { "Idempotency-Key": key } },
-        body
+        body,
+        ...signal2 ? { signal: signal2 } : {}
       }),
       { retry: true, pass: [404, 409], ...signal ? { signal } : {} }
     ),
+    /**
+     * Records a check's decision on the run (public-api 1.64.0). Sent again with the same body and key after a lost
+     * answer: api answers the record it made (200), and records nothing new. A 404 (recording off, `decisions_off`; an
+     * api from before 1.64.0, or no such run, `not_found`; or something that isn't formyl) is answered, not thrown:
+     * writeRecord says what it was. `q` is send's per-call tries and deadlines, and the signal that stops it.
+     */
+    createDecision: (runId, body, key, q = {}) => send(
+      "recording the decision on the run",
+      (signal) => client.POST("/v1/runs/{runId}/decisions", {
+        params: { path: { runId }, header: { "Idempotency-Key": key } },
+        body,
+        ...signal ? { signal } : {}
+      }),
+      { retry: true, pass: [404], ...q }
+    ),
+    /**
+     * The run's decision records, newest first, as summaries (public-api 1.64.0); follow `nextCursor`. `signal` stops
+     * it (Interrupted).
+     */
+    listDecisions: async (runId, cursor, limit = 100, signal) => (await send(
+      "reading the run's decisions",
+      (tried) => client.GET("/v1/runs/{runId}/decisions", {
+        params: { path: { runId }, query: { limit, ...cursor ? { cursor } : {} } },
+        ...tried ? { signal: tried } : {}
+      }),
+      { retry: true, ...signal ? { signal } : {} }
+    )).body,
+    /** One decision record, whole (public-api 1.64.0). `signal` stops it (Interrupted). */
+    getDecision: async (decisionId, signal) => (await send(
+      "reading the decision",
+      (tried) => client.GET("/v1/decisions/{decisionId}", {
+        params: { path: { decisionId } },
+        ...tried ? { signal: tried } : {}
+      }),
+      { retry: true, ...signal ? { signal } : {} }
+    )).body,
     /** The same status again changes nothing, so it is safe to repeat. */
     finishRun: (runId, status) => read(
       "finishing the run",
@@ -1165,1680 +1779,8 @@ async function* paged(page, items) {
   } while (cursor);
 }
 
-// ../../packages/eval-core/src/engine.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
-import { mkdir, open, readFile as readFile2, rm } from "node:fs/promises";
-import * as os from "node:os";
-import { dirname, join } from "node:path";
-
-// ../../packages/eval-core/src/environment.ts
-import { createHash as createHash2 } from "node:crypto";
-
-// ../../packages/eval-core/src/values.ts
-var OUTPUT_LIMIT_BYTES = 262144;
-var REASON_LIMIT_BYTES = 16384;
-var LABEL_LIMIT_CHARS = 200;
-function holdsNonFinite(value) {
-  const stack = [value];
-  while (stack.length > 0) {
-    const v = stack.pop();
-    if (typeof v === "number") {
-      if (!Number.isFinite(v)) return true;
-    } else if (Array.isArray(v)) stack.push(...v);
-    else if (v !== null && typeof v === "object") stack.push(...Object.values(v));
-  }
-  return false;
-}
-var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
-var MAX_DEPTH = 1e3;
-function textProblem(text) {
-  if (text.includes("\0")) return "a NUL character (U+0000)";
-  if (LONE_SURROGATE.test(text)) return "a lone surrogate (half of a UTF-16 pair)";
-  return null;
-}
-function unstorable(value) {
-  const stack = [[value, 0]];
-  while (stack.length > 0) {
-    const [v, depth] = stack.pop();
-    if (typeof v === "string") {
-      const p = textProblem(v);
-      if (p) return p;
-      continue;
-    }
-    if (v === null || typeof v !== "object") continue;
-    if (depth >= MAX_DEPTH) return `nesting deeper than ${MAX_DEPTH} levels`;
-    if (Array.isArray(v)) {
-      for (const x of v) stack.push([x, depth + 1]);
-      continue;
-    }
-    for (const [k, x] of Object.entries(v)) {
-      const p = textProblem(k);
-      if (p) return `${p} in a key`;
-      if (k === "__proto__") return 'a "__proto__" key';
-      if (k === "constructor" && x !== null && typeof x === "object" && "prototype" in x)
-        return 'a "constructor" key holding "prototype"';
-      stack.push([x, depth + 1]);
-    }
-  }
-  return null;
-}
-function outcomeOf(stdout) {
-  const text = stdout.replace(/\r?\n$/, "");
-  if (text === "") return null;
-  try {
-    const value = JSON.parse(text);
-    return holdsNonFinite(value) ? text : value;
-  } catch {
-    return text;
-  }
-}
-function outputBytes(o) {
-  const outcome2 = o.outcome === null || o.outcome === void 0 ? 0 : Buffer.byteLength(JSON.stringify(o.outcome));
-  return outcome2 + Buffer.byteLength(o.error ?? "") + Buffer.byteLength(JSON.stringify(o.metrics ?? {}));
-}
-var isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-function checkMetrics(value) {
-  if (!isObject(value)) return { problems: ["must hold a JSON object of numbers; left out"] };
-  const metrics = {};
-  const problems = [];
-  for (const [name, v] of Object.entries(value)) {
-    const bad = textProblem(name) ?? (name === "__proto__" ? 'the name "__proto__"' : null);
-    if (bad) problems.push(`metric ${JSON.stringify(name)} has ${bad}, which formyl can't store; left out`);
-    else if (typeof v === "number" && Number.isFinite(v)) metrics[name] = v;
-    else problems.push(`metric ${name} is not a finite number; left out`);
-  }
-  return { metrics, problems };
-}
-function checkScore(entry, scorers) {
-  const name = typeof entry.scorer === "string" ? entry.scorer : JSON.stringify(entry.scorer ?? null);
-  const scorer = scorers.find((s) => s.id === entry.scorer || s.name === entry.scorer);
-  const fail = (why) => ({ problem: `score for ${name}: ${why}; left out` });
-  if (!scorer) return fail("the run has no upload scorer of that name or ID");
-  if (scorer.kind !== "upload")
-    return fail(`${scorer.name} is a ${scorer.kind} scorer, which takes no uploads (only upload scorers do)`);
-  const v = entry.value;
-  const shown2 = typeof v === "number" ? String(v) : JSON.stringify(v ?? null);
-  if (scorer.valueType === "number" && !(typeof v === "number" && Number.isFinite(v)))
-    return fail(`a number scorer takes a finite number, not ${shown2}`);
-  if (scorer.valueType === "boolean" && typeof v !== "boolean")
-    return fail(`a boolean scorer takes true or false, not ${shown2}`);
-  if (scorer.valueType === "label" && !(typeof v === "string" && v.length > 0 && [...v].length <= LABEL_LIMIT_CHARS))
-    return fail(`a label scorer takes a string of 1 to ${LABEL_LIMIT_CHARS} characters, not ${shown2.slice(0, 60)}`);
-  if (typeof v === "string" && textProblem(v))
-    return fail(`the label holds ${textProblem(v)}, which formyl can't store`);
-  const reason = entry.reason ?? null;
-  if (reason !== null && (typeof reason !== "string" || Buffer.byteLength(reason) > REASON_LIMIT_BYTES))
-    return fail(`reason must be a string of at most ${REASON_LIMIT_BYTES / 1024} KiB`);
-  if (reason !== null && textProblem(reason))
-    return fail(`the reason holds ${textProblem(reason)}, which formyl can't store`);
-  return { score: { scorer: scorer.name, value: v, reason } };
-}
-function checkScores(value, scorers) {
-  const list2 = Array.isArray(value) ? value : isObject(value) && !("scorer" in value) ? Object.entries(value).map(([scorer, v]) => ({ scorer, value: v })) : void 0;
-  if (!list2) return { problems: [] };
-  const scores = [];
-  const problems = [];
-  for (const entry of list2) {
-    if (!isObject(entry)) {
-      problems.push(`a score must be an object { scorer, value, reason? }, not ${JSON.stringify(entry)}; left out`);
-      continue;
-    }
-    const checked = checkScore(entry, scorers);
-    if ("problem" in checked) problems.push(checked.problem);
-    else if (scores.some((s) => s.scorer === checked.score.scorer))
-      problems.push(`score for ${checked.score.scorer} given twice; the first kept`);
-    else scores.push(checked.score);
-  }
-  return { scores, problems };
-}
-var METADATA_LIMIT_BYTES = 65536;
-function checkRunMetadata(value, what) {
-  if (!isObject(value)) throw new UsageError(`${what} must be an object`);
-  let nonFinite = false;
-  let text;
-  try {
-    text = JSON.stringify(value, (_key, v) => {
-      if (typeof v === "number" && !Number.isFinite(v)) nonFinite = true;
-      return v;
-    });
-  } catch (e) {
-    throw new UsageError(`${what} can't be sent as JSON (${String(e.message).split("\n")[0]})`);
-  }
-  if (nonFinite) throw new UsageError(`${what} holds a number that isn't finite, which JSON can't hold`);
-  const sent = JSON.parse(text);
-  const bad = unstorable(sent);
-  if (bad) throw new UsageError(`${what} holds ${bad}, which formyl can't store`);
-  const bytes = Buffer.byteLength(text);
-  if (bytes > METADATA_LIMIT_BYTES)
-    throw new UsageError(`${what} is ${bytes} bytes, over api's ${METADATA_LIMIT_BYTES / 1024} KiB`);
-  return sent;
-}
-
-// ../../packages/eval-core/src/environment.ts
-var FORMYL_ENVIRONMENT_KEY = "formyl.environment";
-var FORMYL_KEYS = [
-  "client",
-  "clientVersion",
-  "os",
-  "arch",
-  "cpus",
-  "runtime",
-  "runtimeVersion",
-  "concurrency",
-  "trials",
-  "uncommitted",
-  "machine"
-];
-var NAME_RULE = /^[a-z][a-z0-9_.-]{0,63}$/;
-var MAX_KEYS = 50;
-var VALUE_LIMIT_CHARS = 200;
-var ENV_PREFIX = "FORMYL_ENV_";
-var CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
-var isObject2 = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-function nameProblem(name) {
-  if (FORMYL_KEYS.includes(name)) return `is one of formyl's own keys; name it something else, such as \`${name}_name\``;
-  if (!NAME_RULE.test(name)) return "must match ^[a-z][a-z0-9_.-]{0,63}$ (lowercase, at most 64 characters)";
-  return null;
-}
-function stringProblem(v) {
-  if (CONTROL.test(v)) return "holds a control character";
-  const problem = textProblem(v);
-  return problem ? `holds ${problem}, which formyl can't store` : null;
-}
-function checkTeamEnvironment(value, what, variablesIncluded = false) {
-  if (!isObject2(value)) throw new UsageError(`${what} must be an object`);
-  const entries = Object.entries(value);
-  if (entries.length > MAX_KEYS)
-    throw new UsageError(
-      `${what} holds ${entries.length} keys${variablesIncluded ? " (FORMYL_ENV_* variables included)" : ""}, at most ${MAX_KEYS}`
-    );
-  const team = {};
-  for (const [key, v] of entries) {
-    const bad = nameProblem(key);
-    if (bad) throw new UsageError(`${what} key \`${key}\` ${bad}`);
-    const mustBe = `${what} value for \`${key}\` must be a string of 1 to ${VALUE_LIMIT_CHARS} characters or a finite number`;
-    if (typeof v === "number") {
-      if (!Number.isFinite(v)) throw new UsageError(mustBe);
-    } else if (typeof v === "string") {
-      if (v === "" || [...v].length > VALUE_LIMIT_CHARS) throw new UsageError(mustBe);
-      const problem = stringProblem(v);
-      if (problem) throw new UsageError(`${what} value for \`${key}\` ${problem}`);
-    } else throw new UsageError(mustBe);
-    team[key] = v;
-  }
-  return team;
-}
-function teamEnvironmentFromEnv(env) {
-  const team = {};
-  for (const [variable, v] of Object.entries(env)) {
-    if (!variable.startsWith(ENV_PREFIX) || v === void 0 || v === "") continue;
-    const key = variable.slice(ENV_PREFIX.length).toLowerCase();
-    const bad = nameProblem(key);
-    if (bad) throw new UsageError(`${variable}: key \`${key}\` ${bad}`);
-    if ([...v].length > VALUE_LIMIT_CHARS)
-      throw new UsageError(`${variable}: value must be at most ${VALUE_LIMIT_CHARS} characters`);
-    const problem = stringProblem(v);
-    if (problem) throw new UsageError(`${variable}: value ${problem}`);
-    team[key] = v;
-  }
-  return team;
-}
-function hostHash(hostname2) {
-  return createHash2("sha256").update(hostname2).digest("hex");
-}
-function withEnvironment(metadata, record) {
-  if (metadata && Object.hasOwn(metadata, FORMYL_ENVIRONMENT_KEY))
-    throw new UsageError(`metadata key \`${FORMYL_ENVIRONMENT_KEY}\` is formyl's own`);
-  return checkRunMetadata({ ...metadata, [FORMYL_ENVIRONMENT_KEY]: record }, "metadata");
-}
-function storedEnvironment(metadata) {
-  if (!isObject2(metadata)) return null;
-  const r = metadata[FORMYL_ENVIRONMENT_KEY];
-  if (!isObject2(r) || r.v !== 1 || !isObject2(r.team)) return null;
-  const formyl = r.formyl === void 0 ? {} : r.formyl;
-  if (!isObject2(formyl)) return null;
-  const scalar = (v) => typeof v === "string" || typeof v === "boolean" || typeof v === "number" && Number.isFinite(v);
-  if (!Object.values(formyl).every(scalar)) return null;
-  if (!Object.values(r.team).every((v) => typeof v === "string" || typeof v === "number" && Number.isFinite(v)))
-    return null;
-  const team = {};
-  for (const [k, v] of Object.entries(r.team)) if (nameProblem(k) === null) team[k] = v;
-  return { v: 1, formyl, team };
-}
-function environmentChanges(stored, now) {
-  if (stored === null) return null;
-  const out = [];
-  const add = (a, b, key) => {
-    const x = Object.hasOwn(a, key) ? a[key] : void 0;
-    const y = Object.hasOwn(b, key) ? b[key] : void 0;
-    if (x === void 0 ? y === void 0 : y !== void 0 && String(x) === String(y)) return;
-    out.push({ key, was: x ?? null, now: y ?? null });
-  };
-  const was = stored.formyl ?? {};
-  const current = now.formyl ?? {};
-  if (Object.keys(was).length > 0 && Object.keys(current).length > 0) {
-    for (const key of FORMYL_KEYS) if (key !== "machine") add(was, current, key);
-  }
-  for (const key of [.../* @__PURE__ */ new Set([...Object.keys(stored.team), ...Object.keys(now.team)])].sort())
-    add(stored.team, now.team, key);
-  return out;
-}
-function resumeEnvironmentWarning(runName2, changes, role) {
-  const value = (v) => v === null ? "(none)" : String(v);
-  const what = changes.map((c) => `${c.key} ${value(c.was)} \u2192 ${value(c.now)}`).join(", ");
-  const run = role ? `the ${role} run ${runName2}` : `run ${runName2}`;
-  return `warning: resuming ${run} in a different environment from the one it was made in: ${what}`;
-}
-
-// ../../packages/eval-core/src/git.ts
-import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
-function git(cwd, args, env) {
-  return new Promise((done) => {
-    execFile(
-      "git",
-      args,
-      { cwd, timeout: 5e3, ...env ? { env: { ...process.env, ...env } } : {} },
-      (error, stdout) => done(error ? null : stdout.trim())
-    );
-  });
-}
-async function gitInfo(cwd, env) {
-  const commit = await git(cwd, ["rev-parse", "HEAD"]) || null;
-  const branch = await git(cwd, ["symbolic-ref", "--short", "-q", "HEAD"]) || env.GITHUB_HEAD_REF || (env.GITHUB_REF_TYPE === "branch" ? env.GITHUB_REF_NAME : void 0) || null;
-  return { commit, branch };
-}
-async function gitUncommitted(cwd) {
-  const status = await git(cwd, ["status", "--porcelain", "--untracked-files=no"], { GIT_OPTIONAL_LOCKS: "0" });
-  if (status === null) return null;
-  return status !== "";
-}
-async function defaultBranch(cwd, env, flag) {
-  if (flag) return { branch: flag, from: "--baseline-branch" };
-  const remote = await git(cwd, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]);
-  if (remote?.startsWith("origin/")) return { branch: remote.slice("origin/".length), from: "origin/HEAD" };
-  if (env.GITHUB_EVENT_PATH) {
-    try {
-      const event = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, "utf8"));
-      const branch = event.repository?.default_branch;
-      if (typeof branch === "string" && branch) return { branch, from: "the GitHub event's repository.default_branch" };
-    } catch {
-    }
-  }
-  return { branch: "main", from: "the default, main" };
-}
-
-// ../../packages/eval-core/src/pair.ts
-import { randomBytes, randomUUID } from "node:crypto";
-var RUN_PAIR_KEY = "formyl.pairing";
-var RUN_PAIR_RULE = "alternate-v1";
-function pairRunAloneMessage(runId, record, hint) {
-  return `run ${runId} is the ${record.role} of pair ${record.id}, and one run of a pair isn't resumed alone: ` + (hint ? `resume the pair with ${hint}` : "resume the pair, with the baseline's command as well as the candidate's");
-}
-function splitCasesLine(n) {
-  return n === 1 ? "1 case had one version run before the interruption and the other after it, so its latency may not compare fairly." : `${n} cases had one version run before the interruption and the other after it, so their latency may not compare fairly.`;
-}
-var notAPairMessage = (runId) => `run ${runId} isn't one of a pair, so it can't be resumed as one: resume it on its own, without the baseline's command`;
-var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-var SEED = /^[0-9a-f]{32}$/;
-function newRunPair() {
-  return { id: randomUUID(), seed: randomBytes(16).toString("hex") };
-}
-function withRunPair(metadata, record) {
-  refuseRunPairKey(metadata);
-  return checkRunMetadata({ ...metadata, [RUN_PAIR_KEY]: record }, "metadata");
-}
-function refuseRunPairKey(metadata) {
-  if (metadata && Object.hasOwn(metadata, RUN_PAIR_KEY))
-    throw new UsageError(`metadata key \`${RUN_PAIR_KEY}\` is formyl's own`);
-}
-function runPairOf(metadata) {
-  if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) return null;
-  const r = metadata[RUN_PAIR_KEY];
-  if (r === null || typeof r !== "object" || Array.isArray(r)) return null;
-  const { id, role, rule, seed } = r;
-  if (typeof id !== "string" || !UUID.test(id)) return null;
-  if (role !== "baseline" && role !== "candidate") return null;
-  if (rule !== RUN_PAIR_RULE) return null;
-  if (typeof seed !== "string" || !SEED.test(seed)) return null;
-  return { id, role, rule, seed };
-}
-async function findRunPair(api, project, detail, record) {
-  const other = record.role === "baseline" ? "candidate" : "baseline";
-  const what = `run ${detail.id} is the ${record.role} of pair ${record.id}`;
-  const version = `${detail.dataset.name}@${detail.dataset.version}`;
-  let found = null;
-  for (const status of ["running", "finished"]) {
-    for await (const r of paged(
-      (cursor) => api.listRuns({
-        project,
-        dataset: detail.dataset.id,
-        version: detail.dataset.version,
-        status,
-        limit: 200,
-        ...cursor ? { cursor } : {}
-      }),
-      (a) => a.runs
-    )) {
-      const theirs = runPairOf(r.metadata);
-      if (r.id !== detail.id && theirs?.id === record.id && theirs.role === other) {
-        found = { id: r.id, record: theirs };
-        break;
-      }
-    }
-    if (found) break;
-  }
-  if (!found)
-    throw new UsageError(
-      `${what}, and its ${other} run isn't among ${version}'s running or finished runs (a failed or deleted run can't be resumed): start a new pair`
-    );
-  if (found.record.seed !== record.seed)
-    throw new UsageError(`${what}, and its ${other} run ${found.id} has another seed: start a new pair`);
-  const partner = await api.getRun(found.id);
-  if (partner.trials !== detail.trials)
-    throw new UsageError(
-      `${what}, and its ${other} run ${partner.id} has ${partner.trials} trials a case, not ${detail.trials}: start a new pair`
-    );
-  return record.role === "baseline" ? { baseline: detail, candidate: partner } : { baseline: partner, candidate: detail };
-}
-
-// ../../packages/eval-core/src/sequential-record.ts
-var SEQUENTIAL_KEY = "formyl.sequential";
-function sequentialRecord(budget, cases, seed) {
-  const cut2 = Math.min(budget, cases);
-  if (cut2 < MIN_BUDGET) return null;
-  const { looks, levels } = sequentialPlan(cut2);
-  return { v: 1, rule: SEQUENTIAL_RULE, budget: cut2, looks, levels, seed };
-}
-function refuseSequentialKey(metadata) {
-  if (metadata && Object.hasOwn(metadata, SEQUENTIAL_KEY))
-    throw new UsageError(`metadata key \`${SEQUENTIAL_KEY}\` is formyl's own`);
-}
-function withSequential(metadata, record) {
-  refuseSequentialKey(metadata);
-  return checkRunMetadata({ ...metadata, [SEQUENTIAL_KEY]: record }, "metadata");
-}
-var isWhole = (x) => typeof x === "number" && Number.isInteger(x);
-function sequentialOf(run) {
-  const m = run.metadata;
-  if (m === null || typeof m !== "object" || Array.isArray(m)) return null;
-  const r = m[SEQUENTIAL_KEY];
-  if (r === null || typeof r !== "object" || Array.isArray(r)) return null;
-  const { v, rule, budget, looks, levels, seed } = r;
-  if (v !== 1 || rule !== SEQUENTIAL_RULE || !isWhole(budget) || budget < MIN_BUDGET) return null;
-  if (!Array.isArray(looks) || looks.length !== LOOKS || !looks.every(isWhole)) return null;
-  if (!looks.every((n, i) => i === 0 || n > looks[i - 1]) || looks[LOOKS - 1] !== budget) return null;
-  if (!Array.isArray(levels) || levels.length !== LOOKS) return null;
-  if (!levels.every((l) => typeof l === "number" && l > 0 && l < 1)) return null;
-  if (typeof seed !== "string" || seed === "") return null;
-  return { v: 1, rule: SEQUENTIAL_RULE, budget, looks: [...looks], levels: [...levels], seed };
-}
-
-// ../../packages/eval-core/src/engine.ts
-var DEFAULT_BATCH = { outputs: 50, bytes: 4 * 1024 * 1024, ms: 2e3 };
-var RESERVE_LIMIT = 2e3;
-var SCORES_LIMIT = 1e4;
-var ERROR_LIMIT_CHARS = 8192;
-function cutText(text, max) {
-  if (text.length <= max) return text;
-  const cut2 = text.slice(0, max);
-  return /[\uD800-\uDBFF]$/.test(cut2) ? cut2.slice(0, -1) : cut2;
-}
-function completedOutput(job, o, what) {
-  let { outcome: outcome2, error } = o;
-  const { metrics } = o;
-  const bad = outcome2 === null ? null : unstorable(outcome2);
-  if (bad) {
-    outcome2 = null;
-    error = `${what} holds ${bad}, which formyl can't store; not kept${error ? `
-${error}` : ""}`;
-  }
-  const base = {
-    caseKey: job.caseKey,
-    trial: job.trial,
-    startedAt: o.startedAt.toISOString(),
-    finishedAt: o.finishedAt.toISOString(),
-    ...metrics ? { metrics } : {}
-  };
-  if (outputBytes({ outcome: outcome2, error, ...metrics ? { metrics } : {} }) > OUTPUT_LIMIT_BYTES) {
-    outcome2 = null;
-    error = `the outcome, its error and metrics are over ${OUTPUT_LIMIT_BYTES / 1024} KiB, api's limit for an output; not kept`;
-  }
-  return error === null ? { ...base, status: "ok", outcome: outcome2 } : { ...base, status: "error", outcome: outcome2, error: cutText(error, ERROR_LIMIT_CHARS) };
-}
-function storableText(text, what) {
-  const bad = textProblem(text);
-  return bad ? `(${what} not kept: it holds ${bad}, which formyl can't store)` : text;
-}
-var pairKey = (caseKey, trial) => `${caseKey}\0${trial}`;
-async function findDataset(api, project, wanted) {
-  const { datasets } = await api.listDatasets(project);
-  const dataset = datasets.find((d) => d.name === wanted.name || d.id === wanted.name);
-  if (!dataset) throw new UsageError(`project ${project} has no dataset named ${JSON.stringify(wanted.name)}`);
-  const number = wanted.version ?? Math.max(0, ...dataset.versions.map((v) => v.number));
-  const version = dataset.versions.find((v) => v.number === number);
-  if (!version) throw new UsageError(`dataset ${dataset.name} has no version ${number}`);
-  return { id: dataset.id, name: dataset.name, version: version.number, caseCount: version.caseCount };
-}
-var UUID2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-var JUDGE_TRIALS = { min: 1, max: 5, default: 1 };
-function judgeTrialsOf(config) {
-  const t = config !== null && typeof config === "object" && !Array.isArray(config) ? config.trials : void 0;
-  return typeof t === "number" && Number.isInteger(t) && t >= JUDGE_TRIALS.min && t <= JUDGE_TRIALS.max ? t : JUDGE_TRIALS.default;
-}
-var runScorerOf = (s) => ({
-  id: s.id,
-  name: s.name,
-  kind: s.kind,
-  valueType: s.valueType,
-  ...s.kind === "judge" ? { judgeTrials: judgeTrialsOf(s.config) } : {}
-});
-var pairwiseScorerMessage = (scorers) => `${scorers.map((s) => s.name).join(", ")}: a pairwise scorer, which judges two finished runs side by side, never one run, so a run can't be scored by it. Once this run and its baseline are finished, pair them: ` + scorers.map((s) => `formyl pairings create --baseline <runId> --candidate <runId> --scorer ${s.id}`).join("; ");
-var archivedScorerMessage = (project, name, id) => `project ${project}'s scorer ${JSON.stringify(name)} is archived, so new runs can't use it. An owner can unarchive it on the console's Scorers page, or with: formyl scorers unarchive ${id}`;
-async function resolveScorers(api, project, wanted) {
-  const found = [];
-  let all;
-  const listed3 = (name, archived) => collect(
-    paged(
-      (c) => api.listScorers(project, name, c, archived),
-      (a) => a.scorers
-    )
-  );
-  for (const want of wanted) {
-    let scorer;
-    if (UUID2.test(want)) {
-      all ??= await listed3(void 0, true);
-      scorer = all.find((s) => s.id.toLowerCase() === want.toLowerCase());
-    } else {
-      scorer = (await listed3(want, false)).filter((s) => !s.archivedAt).at(-1);
-      if (!scorer) scorer = (await listed3(want, true)).at(-1);
-    }
-    if (!scorer)
-      throw new UsageError(
-        `project ${project} has no scorer ${JSON.stringify(want)}. Make one for the scores your command writes with: formyl scorers create --project ${project} --name ${want} --kind upload --value-type number`
-      );
-    if (scorer.archivedAt) throw new UsageError(archivedScorerMessage(project, scorer.name, scorer.id));
-    if (!found.some((s) => s.id === scorer.id)) found.push(runScorerOf(scorer));
-  }
-  return found;
-}
-async function collect(items) {
-  const all = [];
-  for await (const item of items) all.push(item);
-  return all;
-}
-function defaultRunName(git3, now) {
-  if (git3.commit) return `${git3.branch ?? "detached"}@${git3.commit.slice(0, 7)}`;
-  return `eval ${now.toISOString().slice(0, 19).replace("T", " ")}`;
-}
-var runUrl = (consoleUrl, project, runId, workspace) => `${consoleUrl.replace(/\/+$/, "")}/w/${encodeURIComponent(project)}/runs/${runId}` + (workspace ? `?w=${encodeURIComponent(workspace)}` : "");
-var comparisonUrl = (consoleUrl, project, baselineId, candidateIds, narrowedTo = {}, workspace) => `${consoleUrl.replace(/\/+$/, "")}/w/${encodeURIComponent(project)}/compare?baseline=${encodeURIComponent(baselineId)}&candidates=${candidateIds.map(encodeURIComponent).join(",")}` + (narrowedTo.metricsNone ? "&metrics=none" : "") + (narrowedTo.scorers ?? []).map((s) => `&scorer=${encodeURIComponent(s)}`).join("") + (workspace ? `&w=${encodeURIComponent(workspace)}` : "");
-var journalPath = (cwd, runId) => join(cwd, ".formyl", "runs", `${runId}.scores.jsonl`);
-function createBatcher(api, runId, limits, onFailure, journal) {
-  let pending = [];
-  let bytes = 0;
-  let timer;
-  let chain = Promise.resolve();
-  let failure;
-  let journaling = journal !== void 0;
-  const keep = async (scores) => {
-    if (!journal || !journaling || scores.length === 0) return;
-    try {
-      await mkdir(dirname(journal.path), { recursive: true });
-      const file = await open(journal.path, "a+");
-      try {
-        const { size } = await file.stat();
-        if (size > 0) {
-          const last = Buffer.alloc(1);
-          await file.read(last, 0, 1, size - 1);
-          if (last[0] !== 10) await file.write("\n");
-        }
-        for (const x of scores) await file.write(`${JSON.stringify(x)}
-`);
-      } finally {
-        await file.close();
-      }
-    } catch (e) {
-      const code2 = e.code;
-      if (code2 !== "EROFS" && code2 !== "EACCES" && code2 !== "EPERM") throw e;
-      journaling = false;
-      journal.warn(
-        `can't write the score journal ${journal.path} (${code2}): going on without it, so scores lost before their upload are not sent by --resume (the gate still fails on missing scores)`
-      );
-    }
-  };
-  const send = async (items) => {
-    const scores = items.flatMap(
-      (i) => i.scores.map((s) => ({
-        caseKey: i.output.caseKey,
-        trial: i.output.trial,
-        scorer: s.scorer,
-        value: s.value,
-        ...s.reason === null ? {} : { reason: s.reason }
-      }))
-    );
-    await keep(scores);
-    await api.completeOutputs(
-      runId,
-      items.map((i) => i.output),
-      randomUUID2()
-    );
-    for (let i = 0; i < scores.length; i += SCORES_LIMIT)
-      await api.uploadScores(runId, scores.slice(i, i + SCORES_LIMIT), randomUUID2());
-  };
-  const flush = () => {
-    if (timer) clearTimeout(timer);
-    timer = void 0;
-    const items = pending;
-    pending = [];
-    bytes = 0;
-    if (items.length > 0 && !failure)
-      chain = chain.then(() => failure ? void 0 : send(items)).catch((e) => {
-        failure ??= e;
-        onFailure(e);
-      });
-    return chain;
-  };
-  return {
-    add(item) {
-      pending.push(item);
-      bytes += outputBytes(item.output);
-      if (pending.length >= limits.outputs || bytes >= limits.bytes) void flush();
-      else timer ??= setTimeout(() => void flush(), limits.ms);
-    },
-    /** Sends what is pending and waits for every batch; throws the first batch that failed. */
-    async drain() {
-      await flush();
-      if (failure) throw failure;
-    }
-  };
-}
-async function reserveOutputs(api, runId, pairs) {
-  const { outputs } = await api.createOutputs(
-    runId,
-    pairs.map((p) => ({ caseKey: p.caseKey, trial: p.trial }))
-  );
-  return pairs.map((_, j) => {
-    const ref = outputs[j];
-    if (!ref) throw new FormylError("reserving outputs: the answer is missing outputs");
-    return ref.id;
-  });
-}
-function createTally(log, todo, before, batcher, label = "") {
-  const counts = { ran: 0, ok: 0, errors: 0, before };
-  const problems = [];
-  let shownErrors = 0;
-  let lastProgress = Date.now();
-  return {
-    counts,
-    add(job, done) {
-      for (const text of done.problems) problems.push({ caseKey: job.caseKey, trial: job.trial, text });
-      const { output } = done;
-      counts.ran++;
-      if (output.status === "ok") counts.ok++;
-      else {
-        counts.errors++;
-        if (shownErrors++ < 5) log(`${label}${job.caseKey}/${job.trial}: ${(output.error ?? "").split("\n")[0]}`);
-        else if (shownErrors === 6) log(`${label}(more errors are not shown here; the run has them all)`);
-      }
-      if (Date.now() - lastProgress > 5e3 || counts.ran === todo) {
-        lastProgress = Date.now();
-        log(`${label}${counts.ran} of ${todo} outputs run (${counts.errors} errors)`);
-      }
-      batcher.add({ output, scores: done.scores });
-    },
-    /** The problems, by case key and trial, each named `<caseKey>/<trial>: `. */
-    problems() {
-      problems.sort((a, b) => a.caseKey === b.caseKey ? a.trial - b.trial : a.caseKey < b.caseKey ? -1 : 1);
-      return problems.map((p) => `${p.caseKey}/${p.trial}: ${p.text}`);
-    }
-  };
-}
-async function missingScores(api, runId, scorers) {
-  if (scorers.length === 0) return [];
-  const ok = /* @__PURE__ */ new Set();
-  for await (const o of paged(
-    (c) => api.listOutputs(runId, c),
-    (a) => a.outputs
-  ))
-    if (o.status === "ok") ok.add(o.id);
-  const counts = [];
-  for (const scorer of scorers) {
-    const scored = /* @__PURE__ */ new Set();
-    for await (const x of paged(
-      (c) => api.listScores(runId, scorer.id, c),
-      (a) => a.scores
-    ))
-      if (ok.has(x.outputId)) scored.add(x.outputId);
-    counts.push({ scorer, ok: ok.size, missing: ok.size - scored.size });
-  }
-  return counts;
-}
-async function resendJournal(api, runId, path, completed, scorers) {
-  let text;
-  try {
-    text = await readFile2(path, "utf8");
-  } catch {
-    return 0;
-  }
-  const have = /* @__PURE__ */ new Set();
-  for (const scorer of scorers.filter((x) => x.kind === "upload"))
-    for await (const x of paged(
-      (c) => api.listScores(runId, scorer.id, c),
-      (a) => a.scores
-    ))
-      have.add(`${x.caseKey}\0${x.trial}\0${scorer.name}`);
-  const latest = /* @__PURE__ */ new Map();
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    let x;
-    try {
-      x = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    latest.set(`${x.caseKey}\0${x.trial}\0${x.scorer}`, x);
-  }
-  const send = [...latest.entries()].filter(
-    ([key, x]) => completed.has(pairKey(x.caseKey, x.trial)) && !have.has(key) && scorers.some((s) => s.kind === "upload" && s.name === x.scorer)
-  ).map(([, x]) => x);
-  for (let i = 0; i < send.length; i += SCORES_LIMIT)
-    await api.uploadScores(runId, send.slice(i, i + SCORES_LIMIT), randomUUID2());
-  return send.length;
-}
-var isNamed = (s, named2) => named2.includes(s.name) || named2.some((n) => n.toLowerCase() === s.id.toLowerCase());
-function refusePairwise(scorers, named2) {
-  const pairwise = scorers.filter((s) => s.valueType === "preference" && isNamed(s, named2));
-  if (pairwise.length > 0) throw new UsageError(pairwiseScorerMessage(pairwise));
-}
-async function newRunParts(api, project, wanted, named2, checkScorers) {
-  const dataset = await findDataset(api, project, wanted);
-  if (dataset.caseCount === 0)
-    throw new UsageError(`${dataset.name}@${dataset.version} has no cases: add some before running it`);
-  const scorers = await resolveScorers(api, project, named2);
-  refusePairwise(scorers, named2);
-  checkScorers?.(scorers);
-  return { dataset, scorers };
-}
-async function environmentRecord(input2, deps) {
-  const fromEnv = teamEnvironmentFromEnv(deps.env);
-  const team = checkTeamEnvironment(
-    { ...fromEnv, ...input2.environment },
-    "environment",
-    Object.keys(fromEnv).length > 0
-  );
-  const bun = process.versions.bun;
-  const cpus2 = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
-  const uncommitted = await gitUncommitted(deps.cwd);
-  const formyl = {
-    client: deps.client.name,
-    clientVersion: deps.client.version,
-    os: process.platform,
-    arch: process.arch,
-    ...cpus2 > 0 ? { cpus: cpus2 } : {},
-    runtime: bun ? "bun" : "node",
-    runtimeVersion: bun ?? process.versions.node,
-    concurrency: input2.concurrency,
-    trials: input2.trials ?? 1,
-    ...uncommitted === null ? {} : { uncommitted },
-    machine: hostHash((deps.hostname ?? os.hostname)())
-  };
-  return { v: 1, formyl, team };
-}
-async function resumedScorers(api, project, detail, named2, checkScorers) {
-  const projectScorers = await collect(
-    paged(
-      (c) => api.listScorers(project, void 0, c, true),
-      (a) => a.scorers
-    )
-  );
-  const scorers = projectScorers.filter((s) => detail.scorers.includes(s.id)).map(runScorerOf);
-  const others = named2.filter((n) => !scorers.some((s) => isNamed(s, [n])));
-  refusePairwise(
-    others.flatMap((n) => {
-      const s = projectScorers.filter((x) => isNamed(x, [n])).at(-1);
-      return s ? [runScorerOf(s)] : [];
-    }),
-    others
-  );
-  checkScorers?.(scorers);
-  return scorers;
-}
-function refuseOtherDataset(wanted, detail) {
-  if (wanted && (wanted.name !== detail.dataset.name && wanted.name !== detail.dataset.id || wanted.version !== void 0 && wanted.version !== detail.dataset.version))
-    throw new UsageError(
-      `run ${detail.id} is of ${detail.dataset.name}@${detail.dataset.version}, not ${wanted.name}${wanted.version ? `@${wanted.version}` : ""}`
-    );
-}
-async function warnResumedEnvironment(input2, deps, runs) {
-  const stored = runs.flatMap(({ run, role }) => {
-    const record = storedEnvironment(run.metadata);
-    return record === null ? [] : [{ run, role, record }];
-  });
-  const [first] = stored;
-  if (first === void 0) return;
-  let now;
-  try {
-    now = await environmentRecord({ ...input2, trials: first.run.trials }, deps);
-  } catch (e) {
-    if (!(e instanceof UsageError)) throw e;
-    deps.log(`warning: the environment isn't compared with the run's: ${e.message}`);
-    return;
-  }
-  for (const { run, role, record } of stored) {
-    const changes = environmentChanges(record, now) ?? [];
-    if (changes.length > 0) deps.log(resumeEnvironmentWarning(run.name, changes, role));
-  }
-}
-async function completedPairs(api, runId) {
-  const done = /* @__PURE__ */ new Set();
-  for await (const o of paged(
-    (c) => api.listOutputs(runId, c),
-    (a) => a.outputs
-  ))
-    if (o.status !== null) done.add(pairKey(o.caseKey, o.trial));
-  return done;
-}
-async function runEvaluation(input2, deps) {
-  const { api, log } = deps;
-  const { project } = input2;
-  let run;
-  let dataset;
-  let scorers;
-  let before = 0;
-  const completed = /* @__PURE__ */ new Set();
-  if (input2.resume) {
-    const detail = await api.getRun(input2.resume);
-    const runPair = runPairOf(detail.metadata);
-    if (runPair) throw new UsageError(pairRunAloneMessage(detail.id, runPair, deps.pairResumeHint?.(detail.id)));
-    refuseOtherDataset(input2.dataset, detail);
-    if (detail.status === "finished" && !input2.continuing)
-      log(`run ${detail.name} is finished; running the outputs it is missing, if any`);
-    run = detail;
-    dataset = await findDataset(api, project, { name: detail.dataset.id, version: detail.dataset.version });
-    scorers = await resumedScorers(api, project, detail, input2.scorers, deps.checkScorers);
-    for (const k of await completedPairs(api, detail.id)) completed.add(k);
-    before = completed.size;
-    if (before < dataset.caseCount * detail.trials && !input2.continuing)
-      await warnResumedEnvironment(input2, deps, [{ run: detail }]);
-  } else {
-    if (!input2.dataset) throw new UsageError("--dataset is required (or --resume <runId>)");
-    ({ dataset, scorers } = await newRunParts(api, project, input2.dataset, input2.scorers, deps.checkScorers));
-    refuseRunPairKey(input2.metadata);
-    const own = input2.sequentialRecord ? withSequential(input2.metadata, input2.sequentialRecord) : input2.metadata;
-    if (!input2.sequentialRecord) refuseSequentialKey(input2.metadata);
-    const metadata = withEnvironment(own, await environmentRecord(input2, deps));
-    run = await api.createRun({
-      project,
-      dataset: dataset.id,
-      version: dataset.version,
-      name: input2.name ?? defaultRunName(deps.git, /* @__PURE__ */ new Date()),
-      trials: input2.trials ?? 1,
-      scorers: scorers.map((s) => s.id),
-      metadata,
-      ...input2.promptVersion ? { promptVersion: input2.promptVersion } : {},
-      git: deps.git,
-      source: deps.source
-    });
-  }
-  const workspace = deps.workspace === void 0 ? await api.workspacePublicId() : deps.workspace;
-  const url = runUrl(deps.consoleUrl, project, run.id, workspace);
-  const total = (input2.only ? Math.min(input2.only.size, dataset.caseCount) : dataset.caseCount) * run.trials;
-  if (!input2.continuing) {
-    log(`run ${run.name} (${run.id}) of ${dataset.name}@${dataset.version}: ${url}`);
-    if (before > 0) log(`resuming: ${before} of ${total} outputs were completed before`);
-  }
-  const withUrl = async (p) => {
-    try {
-      return await p;
-    } catch (e) {
-      if (e instanceof FormylError) e.runUrl ??= url;
-      throw e;
-    }
-  };
-  if (input2.resume) {
-    const resent = await withUrl(resendJournal(api, run.id, journalPath(deps.cwd, run.id), completed, scorers));
-    if (resent > 0) log(`sent ${resent} scores again that were kept before their upload was cut off`);
-  }
-  const controller2 = new AbortController();
-  const stopAll = () => controller2.abort();
-  deps.signal?.addEventListener("abort", stopAll, { once: true });
-  let fatal;
-  const journal = journalPath(deps.cwd, run.id);
-  const batcher = createBatcher(
-    api,
-    run.id,
-    deps.batch ?? DEFAULT_BATCH,
-    (e) => {
-      fatal ??= e;
-      controller2.abort();
-    },
-    { path: journal, warn: log }
-  );
-  deps.onStart?.();
-  async function* jobs() {
-    for (let cursor = null, first = true; first || cursor; first = false) {
-      const page = await api.listCases(dataset.id, dataset.version, cursor);
-      cursor = page.nextCursor;
-      const pairs = page.cases.filter((c) => !input2.only || input2.only.has(c.key)).flatMap(
-        (c) => Array.from({ length: run.trials }, (_, i) => ({
-          caseKey: c.key,
-          trial: i + 1,
-          input: c.input,
-          expected: c.expected ?? null,
-          metadata: c.metadata ?? {}
-        })).filter((p) => !completed.has(pairKey(p.caseKey, p.trial)))
-      );
-      for (let i = 0; i < pairs.length; i += RESERVE_LIMIT) {
-        const chunk = pairs.slice(i, i + RESERVE_LIMIT);
-        const ids = await reserveOutputs(api, run.id, chunk);
-        for (const [j, p] of chunk.entries()) yield { ...p, outputId: ids[j] };
-      }
-    }
-  }
-  const tally = createTally(log, total - before, before, batcher);
-  const { counts } = tally;
-  const execute = async (job) => {
-    const done = await deps.execute(job, { run, scorers, signal: controller2.signal });
-    if (done) tally.add(job, done);
-  };
-  const iterator = jobs();
-  const worker = async () => {
-    while (!controller2.signal.aborted && !fatal) {
-      let next;
-      try {
-        next = await iterator.next();
-      } catch (e) {
-        fatal ??= e;
-        return;
-      }
-      if (next.done) return;
-      await execute(next.value);
-    }
-  };
-  await Promise.all(Array.from({ length: input2.concurrency }, worker));
-  deps.signal?.removeEventListener("abort", stopAll);
-  const interrupted = deps.signal?.aborted === true;
-  const resume = deps.resumeHint(run.id);
-  try {
-    await batcher.drain();
-  } catch (e) {
-    fatal ??= e;
-  }
-  if (fatal) {
-    const e = new FormylError(
-      `${fatal.message}
-The run stays running with the outputs it has (${url}). To finish it: ${resume}`
-    );
-    e.runUrl = url;
-    throw e;
-  }
-  const result = { url, workspace, dataset, scorers, counts, problems: tally.problems(), interrupted };
-  if (interrupted) {
-    log(`interrupted: the run stays running with the outputs it has. To finish it: ${resume}`);
-    return { ...result, run };
-  }
-  if (input2.keepOpen) return { ...result, run };
-  await deps.beforeFinish?.();
-  const finished = await withUrl(api.finishRun(run.id, "finished"));
-  await rm(journal, { force: true });
-  if (input2.resume) {
-    const named2 = scorers.filter((s) => s.kind === "upload" && isNamed(s, input2.scorers));
-    for (const c of await withUrl(missingScores(api, run.id, named2)))
-      if (c.missing > 0) log(`${c.scorer.name}: ${c.missing} of the run's ${c.ok} ok outputs have no score`);
-  }
-  return { ...result, run: finished };
-}
-
-// ../../packages/eval-core/src/policy.ts
-import { execFile as execFile2 } from "node:child_process";
-import { lstat, open as open2, realpath } from "node:fs/promises";
-import { isAbsolute, join as join2, relative, resolve, sep } from "node:path";
-
-// ../../packages/eval-core/src/policy-yaml.ts
-var PolicyError = class extends Error {
-  name = "PolicyError";
-  path;
-  line;
-  constructor(path, line, problem) {
-    super(line === null ? `${path}: ${problem}` : `${path} line ${line}: ${problem}`);
-    this.path = path;
-    this.line = line;
-  }
-};
-var MAX_BYTES = 65536;
-var MAX_NESTING = 16;
-var TOO_LARGE = `larger than 64 KiB (${MAX_BYTES} bytes); a policy file is at most that`;
-function keySegment(key) {
-  let plain = key !== "";
-  for (const c of key) if (c === "." || c === "[" || c === "]" || c === '"' || c === "\\") plain = false;
-  if (plain) return key;
-  let out = '"';
-  for (const c of key) out += c === '"' || c === "\\" ? `\\${c}` : c;
-  return `${out}"`;
-}
-var keyPath = (parent, key) => parent === "" ? keySegment(key) : `${parent}.${keySegment(key)}`;
-var itemPath = (parent, index) => `${parent}[${index}]`;
-var at = (kp) => kp === "" ? "" : `${kp}: `;
-var JSON_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
-var HEX4 = /^[0-9a-fA-F]{4}$/;
-var NULLS = /* @__PURE__ */ new Set(["null", "Null", "NULL", "~"]);
-function spacesAt(s, from = 0) {
-  let i = from;
-  while (s[i] === " ") i++;
-  return i - from;
-}
-function trimEndSpaces(s) {
-  let end = s.length;
-  while (end > 0 && s[end - 1] === " ") end--;
-  return s.slice(0, end);
-}
-var isItem = (text) => text === "-" || text.startsWith("- ") || text.startsWith("-	");
-var isMarker = (content) => (content.startsWith("---") || content.startsWith("...")) && (content.length === 3 || content[3] === " ");
-function refusedChar(code2) {
-  return code2 < 32 && code2 !== 9 && code2 !== 10 || code2 >= 127 && code2 <= 159 || code2 === 65279;
-}
-var codePoint = (code2) => `U+${code2.toString(16).toUpperCase().padStart(4, "0")}`;
-function parseYamlSubset(text, path) {
-  const where2 = /* @__PURE__ */ new Map();
-  const lineOf = (kp) => where2.get(kp) ?? null;
-  const fail = (no, problem) => {
-    throw new PolicyError(path, no, problem);
-  };
-  if (Buffer.byteLength(text, "utf8") > MAX_BYTES) throw new PolicyError(path, null, TOO_LARGE);
-  const lines = [];
-  const body = (text.startsWith("\uFEFF") ? text.slice(1) : text).split("\r\n").join("\n");
-  let started = false;
-  for (const [index, line] of body.split("\n").entries()) {
-    const no = index + 1;
-    for (let c = 0; c < line.length; c++) {
-      const code2 = line.charCodeAt(c);
-      if (code2 === 65279) fail(no, "a byte order mark (U+FEFF) after the start of the file");
-      if (refusedChar(code2))
-        fail(no, `a control character (${codePoint(code2)}); write it as an escape in double quotes`);
-    }
-    let lead = 0;
-    while (line[lead] === " " || line[lead] === "	") lead++;
-    if (lead === line.length) continue;
-    if (line.slice(0, lead).includes("	")) fail(no, "a tab in the indentation; indent with spaces");
-    const content = line.slice(lead);
-    if (content.startsWith("#")) continue;
-    if (lead === 0 && isMarker(content)) {
-      const rest = content.slice(3 + spacesAt(content, 3));
-      if (!started && content.startsWith("---") && (rest === "" || rest.startsWith("#"))) {
-        started = true;
-        if (lines.length === 0) continue;
-      }
-      fail(no, "a document marker (--- or ...) after the start; the policy file is one document");
-    }
-    lines.push({ no, indent: lead, text: content });
-  }
-  function quoted(text2, kp, no) {
-    if (text2[0] === "'") {
-      const parts = [];
-      for (let i2 = 1; i2 < text2.length; i2++) {
-        if (text2[i2] !== "'") parts.push(text2[i2]);
-        else if (text2[i2 + 1] === "'") {
-          parts.push("'");
-          i2++;
-        } else return { value: parts.join(""), end: i2 + 1 };
-      }
-      return fail(no, `${at(kp)}a quoted value must end on its line`);
-    }
-    for (let i2 = 1; i2 < text2.length; i2++) {
-      const c = text2[i2];
-      if (c === '"') return { value: JSON.parse(text2.slice(0, i2 + 1)), end: i2 + 1 };
-      if (c < " ") fail(no, `${at(kp)}a control character in a double-quoted value; write it as an escape, such as \\t`);
-      if (c === "\\") {
-        const e = text2[i2 + 1];
-        if (e === void 0) break;
-        if (e === "u") {
-          if (!HEX4.test(text2.slice(i2 + 2, i2 + 6))) fail(no, `${at(kp)}\\u needs four hex digits`);
-          i2 += 5;
-        } else if ('"\\/bfnrt'.includes(e)) i2++;
-        else fail(no, `${at(kp)}"\\${e}" isn't one of JSON's escapes`);
-      }
-    }
-    return fail(no, `${at(kp)}a quoted value must end on its line`);
-  }
-  function afterQuoted(rest, kp, no) {
-    const spaces = spacesAt(rest);
-    if (spaces === rest.length || spaces > 0 && rest[spaces] === "#") return;
-    let blank = 0;
-    while (rest[blank] === " " || rest[blank] === "	") blank++;
-    if (rest.slice(0, blank).includes("	")) fail(no, "a tab outside quotes; use spaces");
-    fail(no, `${at(kp)}text after a quoted value`);
-  }
-  function checkStart(plain, kp, no) {
-    const c = plain[0];
-    const spaced = plain.length === 1 || plain[1] === " ";
-    if (c === "&") fail(no, `${at(kp)}anchors (&) aren't supported`);
-    if (c === "*") fail(no, `${at(kp)}aliases (*) aren't supported`);
-    if (c === "!") fail(no, `${at(kp)}tags (!) aren't supported`);
-    if (c === "[" || c === "{")
-      fail(no, `${at(kp)}flow collections ([ ] and { }) aren't supported; use a block list or map`);
-    if (c === "|" || c === ">")
-      fail(no, `${at(kp)}block scalars (| and >) aren't supported; keep the value on one line`);
-    if (c === "?" && spaced) fail(no, `${at(kp)}complex keys (?) aren't supported`);
-    if (c === "-" && spaced) fail(no, `${at(kp)}a list must start on a line of its own`);
-    if ("%@`,]}".includes(c)) fail(no, `${at(kp)}a plain value can't start with "${c}"; quote it`);
-  }
-  function inline(text2, kp, no) {
-    const rest = text2.slice(spacesAt(text2));
-    if (rest === "" || rest.startsWith("#")) return { scalar: false };
-    if (rest[0] === '"' || rest[0] === "'") {
-      const q = quoted(rest, kp, no);
-      afterQuoted(rest.slice(q.end), kp, no);
-      return { scalar: true, value: q.value };
-    }
-    const comment2 = rest.indexOf(" #");
-    const plain = trimEndSpaces(comment2 === -1 ? rest : rest.slice(0, comment2));
-    if (plain.includes("	")) fail(no, "a tab outside quotes; use spaces");
-    checkStart(plain, kp, no);
-    if (NULLS.has(plain)) fail(no, `${at(kp)}${plain} reads as no value; quote it for the text, or leave the key out`);
-    if (plain.includes(": ") || plain.endsWith(":"))
-      fail(no, `${at(kp)}a plain value can't hold ": " or end in ":"; quote it`);
-    if (plain === "true") return { scalar: true, value: true };
-    if (plain === "false") return { scalar: true, value: false };
-    if (JSON_NUMBER.test(plain)) {
-      const n = Number(plain);
-      if (!Number.isFinite(n)) fail(no, `${at(kp)}a number too large to hold`);
-      return { scalar: true, value: n === 0 ? 0 : n };
-    }
-    return { scalar: true, value: plain };
-  }
-  function splitKey(text2, no) {
-    if (text2[0] === '"' || text2[0] === "'") {
-      let q;
-      try {
-        q = quoted(text2, "", no);
-      } catch {
-        return null;
-      }
-      const colon = q.end + spacesAt(text2, q.end);
-      if (text2[colon] === ":" && (colon + 1 === text2.length || text2[colon + 1] === " "))
-        return { key: q.value, rest: text2.slice(colon + 1) };
-      return null;
-    }
-    for (let i2 = 0; i2 < text2.length; i2++) {
-      if (text2[i2] === "#" && i2 > 0 && text2[i2 - 1] === " ") return null;
-      if (text2[i2] === ":" && (i2 + 1 === text2.length || text2[i2 + 1] === " "))
-        return { key: trimEndSpaces(text2.slice(0, i2)), rest: text2.slice(i2 + 1) };
-    }
-    return null;
-  }
-  let i = 0;
-  function node(indent, kp, depth) {
-    return isItem(lines[i].text) ? list2(indent, kp, false, depth) : map(indent, kp, depth);
-  }
-  function enter(depth) {
-    if (depth > MAX_NESTING) fail(lines[i].no, `nested deeper than ${MAX_NESTING} levels`);
-  }
-  function map(n, kp, depth) {
-    enter(depth);
-    const out = {};
-    let inlineOf = null;
-    while (i < lines.length) {
-      const line = lines[i];
-      if (line.indent < n) break;
-      if (line.indent > n)
-        fail(
-          line.no,
-          inlineOf === null ? "unexpected indentation" : `${inlineOf}: a continued line; a value must fit on one line`
-        );
-      if (isItem(line.text)) fail(line.no, "a list item among keys");
-      const quotedKey = line.text[0] === '"' || line.text[0] === "'";
-      const split = splitKey(line.text, line.no);
-      if (split === null) {
-        if (quotedKey) {
-          const q = quoted(line.text, "", line.no);
-          if (line.text[q.end + spacesAt(line.text, q.end)] === ":") fail(line.no, 'expected ": " after a quoted key');
-        } else if (line.text.includes("	")) fail(line.no, "a tab outside quotes; use spaces");
-        fail(line.no, 'expected "key: value" here');
-      }
-      const { key, rest } = split;
-      if (!quotedKey) {
-        if (key === "") fail(line.no, "a key can't be empty");
-        if (key.includes("	")) fail(line.no, "a tab outside quotes; use spaces");
-        checkStart(key, "", line.no);
-      }
-      const ckp = keyPath(kp, key);
-      if (Object.hasOwn(out, key)) fail(line.no, `${ckp}: duplicate key (the first is on line ${where2.get(ckp)})`);
-      where2.set(ckp, line.no);
-      i++;
-      const v = inline(rest, ckp, line.no);
-      let value2;
-      if (v.scalar) {
-        value2 = v.value;
-        inlineOf = ckp;
-      } else {
-        const next = lines[i];
-        if (next !== void 0 && next.indent > n) value2 = node(next.indent, ckp, depth + 1);
-        else if (next !== void 0 && next.indent === n && isItem(next.text)) value2 = list2(n, ckp, true, depth + 1);
-        else fail(line.no, `${ckp}: no value, and no indented block under it`);
-        inlineOf = null;
-      }
-      Object.defineProperty(out, key, { value: value2, enumerable: true, writable: true, configurable: true });
-    }
-    return out;
-  }
-  function list2(n, kp, atKeyIndent, depth) {
-    enter(depth);
-    const out = [];
-    let inlineOf = null;
-    while (i < lines.length) {
-      const line = lines[i];
-      if (line.indent < n) break;
-      if (line.indent > n)
-        fail(
-          line.no,
-          inlineOf === null ? "unexpected indentation" : `${inlineOf}: a continued line; a value must fit on one line`
-        );
-      if (!isItem(line.text)) {
-        if (atKeyIndent) break;
-        fail(line.no, "expected a list item here");
-      }
-      const ikp = itemPath(kp, out.length);
-      where2.set(ikp, line.no);
-      const spaces = spacesAt(line.text, 1);
-      const content = line.text.slice(1 + spaces);
-      if (content.startsWith("	")) fail(line.no, "a tab outside quotes; use spaces");
-      if (content === "" || content.startsWith("#")) {
-        i++;
-        const next = lines[i];
-        if (next === void 0 || next.indent <= n) fail(line.no, `${ikp}: no value, and no indented block under it`);
-        out.push(node(next.indent, ikp, depth + 1));
-        inlineOf = null;
-      } else if (isItem(content) || splitKey(content, line.no) !== null) {
-        const column = n + 1 + spaces;
-        lines[i] = { no: line.no, indent: column, text: content };
-        out.push(node(column, ikp, depth + 1));
-        inlineOf = null;
-      } else {
-        i++;
-        out.push(inline(content, ikp, line.no).value);
-        inlineOf = ikp;
-      }
-    }
-    return out;
-  }
-  const first = lines[0];
-  if (first === void 0) return { value: null, lineOf };
-  where2.set("", first.no);
-  let value;
-  if (!isItem(first.text) && splitKey(first.text, first.no) === null) {
-    i = 1;
-    value = inline(first.text, "", first.no).value;
-    if (i < lines.length) fail(lines[i].no, "a continued line; a value must fit on one line");
-  } else {
-    value = node(first.indent, "", 1);
-    if (i < lines.length) fail(lines[i].no, "unexpected indentation");
-  }
-  return { value, lineOf };
-}
-
-// ../../packages/eval-core/src/policy.ts
-var POLICY_FILE = ".formyl/policy.yml";
-var EXCEPTION_MAX_DAYS = 90;
-var ALLOWS = ["not_proven", "worse", "missing"];
-var ROOT_KEYS = ["version", "mode", "limits", "exceptions"];
-var LIMIT_KEYS = ["scorer", "metric", "over", "under", "max_loss", "max_increase", "max_gain", "max_decrease"];
-var EXCEPTION_KEYS = ["scorer", "metric", "over", "under", "allow", "reason", "expires"];
-var AGENT_ERROR_RATE = "agent_error_rate";
-var SHARES_LIMIT = 8;
-var shareOf = (t) => {
-  if (!("metric" in t)) return null;
-  if (t.over !== void 0) return { side: "over", threshold: t.over };
-  if (t.under !== void 0) return { side: "under", threshold: t.under };
-  return null;
-};
-var targetName = (t) => {
-  if ("scorer" in t) return t.scorer;
-  const share = shareOf(t);
-  return share === null ? t.metric : `${t.metric} ${share.side} ${String(share.threshold)}`;
-};
-var isMap = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-var has = (m, key) => Object.hasOwn(m, key);
-function kind(v) {
-  if (v === null) return "no value";
-  if (typeof v === "string") return "text";
-  if (typeof v === "number") return "a number";
-  if (typeof v === "boolean") return "true or false";
-  if (Array.isArray(v)) return "a list";
-  return "a map";
-}
-function isBlank(s) {
-  for (const c of s) if (c !== " " && c !== "	" && c !== "\n" && c !== "\r") return false;
-  return true;
-}
-var DATE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/;
-function isDate(s) {
-  const m = DATE.exec(s);
-  if (!m) return false;
-  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
-  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
-  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
-  return y >= 1 && days !== void 0 && d >= 1 && d <= days;
-}
-var describeTarget = (t) => {
-  if ("scorer" in t) return `scorer "${t.scorer}"`;
-  return shareOf(t) === null ? `metric "${t.metric}"` : targetName(t);
-};
-var sameTarget = (a, b) => {
-  if ("scorer" in a) return "scorer" in b && a.scorer === b.scorer;
-  if (!("metric" in b) || a.metric !== b.metric) return false;
-  const [x, y] = [shareOf(a), shareOf(b)];
-  return x === null || y === null ? x === y : x.side === y.side && x.threshold === y.threshold;
-};
-function validatePolicy(raw, path, lineOf = () => null) {
-  const fail = (kp, problem) => {
-    throw new PolicyError(path, lineOf(kp), problem);
-  };
-  const checkKeys = (m, kp, known, takes) => {
-    const unknown = Object.keys(m).filter((k) => !known.includes(k)).map((k) => ({ k, line: lineOf(keyPath(kp, k)) ?? Number.POSITIVE_INFINITY })).sort((a, b) => a.line - b.line)[0];
-    if (unknown) fail(keyPath(kp, unknown.k), `${keyPath(kp, unknown.k)} is an unknown key; ${takes}`);
-  };
-  const text = (m, kp, key) => {
-    const v = m[key];
-    const at2 = keyPath(kp, key);
-    if (typeof v !== "string") return fail(at2, `${at2} must be text, not ${kind(v)}`);
-    if (isBlank(v)) return fail(at2, `${at2} must not be blank`);
-    return v;
-  };
-  const target = (m, kp) => {
-    if (has(m, "scorer") && has(m, "metric")) fail(kp, `${kp} names both a scorer and a metric; name one`);
-    if (has(m, "scorer")) return { scorer: text(m, kp, "scorer") };
-    if (has(m, "metric")) return { metric: text(m, kp, "metric") };
-    return fail(kp, `${kp} names no scorer or metric`);
-  };
-  const withShare = (m, kp, t, isLimit) => {
-    if (has(m, "over") && has(m, "under")) fail(kp, `${kp} has both over and under; give one`);
-    const side = has(m, "over") ? "over" : has(m, "under") ? "under" : null;
-    if (side === null) return t;
-    const at2 = `${kp}.${side}`;
-    if ("scorer" in t)
-      return fail(at2, `${at2}: over and under take a metric; a number scorer's limit is on its mean, so give it a scale`);
-    const v = m[side];
-    if (typeof v !== "number") return fail(at2, `${at2} must be a number, not ${kind(v)}`);
-    if (!Number.isFinite(v)) fail(at2, `${at2} must be a finite number`);
-    if (isLimit && has(m, "max_loss"))
-      fail(
-        `${kp}.max_loss`,
-        `${kp}.max_loss: a share past a threshold takes max_increase: more cases past it is always worse`
-      );
-    if (t.metric === AGENT_ERROR_RATE)
-      fail(at2, `${at2}: agent_error_rate is already a share (of failed trials); limit it with max_increase alone`);
-    return { metric: t.metric, [side]: v === 0 ? 0 : v };
-  };
-  const list2 = (key) => {
-    if (!has(root, key)) return [];
-    const v = root[key];
-    if (!Array.isArray(v)) return fail(key, `${key} must be a list`);
-    return v;
-  };
-  if (raw === null || raw === void 0) throw new PolicyError(path, null, "the file is empty; it needs version: 1");
-  if (!isMap(raw)) return fail("", `the file must hold keys, such as version: 1, not ${kind(raw)}`);
-  const root = raw;
-  checkKeys(root, "", ROOT_KEYS, "the file takes version, mode, limits and exceptions");
-  if (!has(root, "version")) fail("", "version is missing; the file needs version: 1");
-  if (root.version !== 1) fail("version", "version must be 1, the only version formyl reads");
-  const mode = has(root, "mode") ? root.mode : "enforce";
-  if (mode !== "enforce" && mode !== "warn") fail("mode", "mode must be enforce or warn");
-  const limits = [];
-  for (const [index, item] of list2("limits").entries()) {
-    const kp = `limits[${index}]`;
-    if (!isMap(item)) fail(kp, `${kp} must be a map, with scorer or metric, and max_loss or max_increase`);
-    const m = item;
-    checkKeys(m, kp, LIMIT_KEYS, "a limit takes scorer or metric, and max_loss or max_increase");
-    const t = withShare(m, kp, target(m, kp), true);
-    if (has(m, "max_loss") && has(m, "max_increase")) fail(kp, `${kp} has both max_loss and max_increase; give one`);
-    const key = has(m, "max_loss") ? "max_loss" : has(m, "max_increase") ? "max_increase" : null;
-    if (key === null) return fail(kp, `${kp} has no max_loss or max_increase`);
-    const bound = m[key];
-    if (typeof bound !== "number") fail(`${kp}.${key}`, `${kp}.${key} must be a number, not ${kind(bound)}`);
-    if (bound < 0) fail(`${kp}.${key}`, `${kp}.${key} must be 0 or more`);
-    const isShare = shareOf(t) !== null;
-    if (isShare && bound >= 1)
-      fail(
-        `${kp}.${key}`,
-        `${kp}.${key} must be below 1 for a share past a threshold: a share can't rise by 100 points or more`
-      );
-    if (has(m, "max_gain") && has(m, "max_decrease")) fail(kp, `${kp} has both max_gain and max_decrease; give one`);
-    if (has(m, "max_gain") && key !== "max_loss")
-      fail(kp, `${kp}: max_gain goes with max_loss; beside max_increase the second end is max_decrease`);
-    if (has(m, "max_decrease") && key !== "max_increase")
-      fail(kp, `${kp}: max_decrease goes with max_increase; beside max_loss the second end is max_gain`);
-    const second = key === "max_loss" ? "max_gain" : "max_decrease";
-    const end = has(m, second) ? m[second] : void 0;
-    if (end !== void 0) {
-      if (typeof end !== "number") fail(`${kp}.${second}`, `${kp}.${second} must be a number, not ${kind(end)}`);
-      if (bound === 0) fail(`${kp}.${key}`, `${kp}.${key} must be above 0 in a range`);
-      if (!(end > 0)) fail(`${kp}.${second}`, `${kp}.${second} must be above 0 in a range`);
-      if (isShare && end >= 1)
-        fail(
-          `${kp}.${second}`,
-          `${kp}.${second} must be below 1 for a share past a threshold: a share can't fall by 100 points or more`
-        );
-    }
-    const first = limits.findIndex((l) => sameTarget(l, t));
-    if (first !== -1) fail(kp, `${kp} is a second limit on ${describeTarget(t)}, after limits[${first}]`);
-    if (isShare && limits.filter((l) => shareOf(l) !== null).length === SHARES_LIMIT)
-      fail(kp, `${kp} is a ninth share past a threshold; a comparison takes at most 8, overs and unders together`);
-    const by = key === "max_loss" ? { maxLoss: bound, ...end === void 0 ? {} : { maxGain: end } } : { maxIncrease: bound, ...end === void 0 ? {} : { maxDecrease: end } };
-    limits.push({ ...t, ...by, line: lineOf(kp) });
-  }
-  const exceptions = [];
-  for (const [index, item] of list2("exceptions").entries()) {
-    const kp = `exceptions[${index}]`;
-    if (!isMap(item)) fail(kp, `${kp} must be a map, with scorer or metric, allow, reason and expires`);
-    const m = item;
-    checkKeys(m, kp, EXCEPTION_KEYS, "an exception takes scorer or metric, allow, reason and expires");
-    const t = withShare(m, kp, target(m, kp), false);
-    if (!has(m, "allow")) fail(kp, `${kp}.allow is missing`);
-    const allow = m.allow;
-    if (!ALLOWS.includes(allow)) fail(`${kp}.allow`, `${kp}.allow must be not_proven, worse or missing`);
-    if (!has(m, "reason")) fail(kp, `${kp}.reason is missing`);
-    const reason = text(m, kp, "reason");
-    if (!has(m, "expires")) fail(kp, `${kp}.expires is missing`);
-    const expires = m.expires;
-    if (typeof expires !== "string" || !isDate(expires))
-      fail(`${kp}.expires`, `${kp}.expires must be a date, YYYY-MM-DD`);
-    const first = exceptions.findIndex((e) => sameTarget(e, t) && e.allow === allow);
-    if (first !== -1)
-      fail(kp, `${kp} is a second exception allowing ${allow} for ${describeTarget(t)}, after exceptions[${first}]`);
-    exceptions.push({
-      ...t,
-      allow,
-      reason,
-      expires,
-      line: lineOf(kp)
-    });
-  }
-  return { version: 1, mode, limits, exceptions, path };
-}
-function parsePolicy(text, path) {
-  const { value, lineOf } = parseYamlSubset(text, path);
-  return validatePolicy(value, path, lineOf);
-}
-var DAY_MS = 864e5;
-var dayOf = (date) => Date.parse(`${date}T00:00:00Z`) / DAY_MS;
-function exceptionState(e, today) {
-  if (!isDate(today)) throw new Error(`today must be a date, YYYY-MM-DD, not "${today}"`);
-  if (!isDate(e.expires)) throw new Error(`an exception's expires must be a date, YYYY-MM-DD, not "${e.expires}"`);
-  const ahead = dayOf(e.expires) - dayOf(today);
-  if (ahead < 0) return "expired";
-  if (ahead > EXCEPTION_MAX_DAYS) return "too_long";
-  return "in_force";
-}
-var NOT_A_REPOSITORY = /^fatal: not a git repository \(or any (?:of the parent directories|parent up to mount point)/;
-function gitRoot(cwd, env) {
-  return new Promise((done, failed) => {
-    execFile2(
-      "git",
-      ["rev-parse", "--show-toplevel"],
-      { cwd, env: { ...env, LC_ALL: "C" }, timeout: 5e3 },
-      (error, stdout, stderr) => {
-        const out = stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
-        if (!error && out !== "") return done(out);
-        if (error?.code === 128 && NOT_A_REPOSITORY.test(stderr)) return done(null);
-        const why = stderr.split("\n")[0] || (error?.killed ? "timed out" : String(error?.code ?? "no answer"));
-        failed(new PolicyError(POLICY_FILE, null, `can't find the repository's root (git: ${why})`));
-      }
-    );
-  });
-}
-async function findPolicy(cwd, env) {
-  const start = resolve(cwd);
-  const top = await gitRoot(start, env) ?? start;
-  const root = await realpath(top).catch(() => top);
-  const file = join2(root, POLICY_FILE);
-  const refuse = (problem) => {
-    throw new PolicyError(POLICY_FILE, null, problem);
-  };
-  const code2 = (e) => e.code ?? e.message;
-  try {
-    await lstat(file);
-  } catch (e) {
-    if (code2(e) === "ENOENT" || code2(e) === "ENOTDIR") return null;
-    refuse(`can't be read (${code2(e)})`);
-  }
-  const real = await realpath(file).catch((e) => refuse(`can't be read (${code2(e)})`));
-  const inside = relative(root, real);
-  if (inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside))
-    refuse("links outside the repository; the policy file must be in it");
-  const handle = await open2(real, "r").catch((e) => refuse(`can't be read (${code2(e)})`));
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) refuse("isn't a regular file");
-    if (info.size > MAX_BYTES) refuse(TOO_LARGE);
-    const buffer = Buffer.alloc(MAX_BYTES + 1);
-    let length = 0;
-    while (length < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
-      if (bytesRead === 0) break;
-      length += bytesRead;
-    }
-    if (length > MAX_BYTES) refuse(TOO_LARGE);
-    let text;
-    try {
-      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, length));
-    } catch {
-      return refuse("isn't UTF-8 text");
-    }
-    return { path: POLICY_FILE, text };
-  } finally {
-    await handle.close();
-  }
-}
-async function readPolicy(cwd, env) {
-  try {
-    const found = await findPolicy(cwd, env);
-    return found === null ? null : parsePolicy(found.text, found.path);
-  } catch (e) {
-    if (e instanceof PolicyError) return e;
-    throw e;
-  }
-}
-
-// ../../packages/eval-core/src/compare.ts
-async function findBranchBaseline(api, q) {
-  const { runs } = await api.listRuns({
-    project: q.project,
-    dataset: q.datasetId,
-    version: q.version,
-    branch: q.branch,
-    status: "finished"
-  });
-  return runs.find((r) => r.id !== q.exclude) ?? null;
-}
-var SCORES_POLL_MS = 5e3;
-var SCORED_BY_FORMYL = /* @__PURE__ */ new Set(["check", "judge"]);
-function scoringShortfall(scorer, ok, scores) {
-  if (scorer.kind === "judge") {
-    const trials = scorer.judgeTrials ?? 1;
-    const scored2 = /* @__PURE__ */ new Set();
-    for (const s of scores) {
-      const t = s.judgeTrial ?? 0;
-      if (Number.isInteger(t) && t >= 0 && t < trials) scored2.add(`${s.outputId}\0${t}`);
-    }
-    return scored2.size >= ok * trials ? null : `${scorer.name} ${scored2.size} of ${ok * trials} judge trials`;
-  }
-  const scored = new Set(scores.map((s) => s.outputId)).size;
-  return scored >= ok ? null : `${scorer.name} ${scored} of ${ok}`;
-}
-var scoresWaitingMessage = (short) => `waiting for formyl to score the run (${short.join(", ")})`;
-var scoresTimeoutMessage = (timeoutMs, short, option = "--scores-timeout", subject = "this run") => `formyl's scores of ${subject} are not all in after ${timeoutMs / 1e3} s (${short.join(", ")}): not comparing without them. Compare later with formyl comparisons get, or raise ${option}.`;
-async function waitForScores(api, q, log) {
-  const waited = q.scorers.filter((s) => SCORED_BY_FORMYL.has(s.kind));
-  if (waited.length === 0) return;
-  const stopped = () => {
-    if (q.signal?.aborted) throw new Interrupted("waiting for formyl's scores: interrupted");
-  };
-  const run = await api.getRun(q.runId);
-  const ok = run.outputs.completed - run.outputs.errors;
-  const deadline = Date.now() + q.timeoutMs;
-  for (let logged = false; ; ) {
-    stopped();
-    const short = [];
-    for (const s of waited) {
-      const scores = [];
-      for await (const score2 of paged(
-        (c) => api.listScores(q.runId, s.id, c),
-        (a) => a.scores
-      ))
-        scores.push(score2);
-      const shortfall = scoringShortfall(s, ok, scores);
-      if (shortfall) short.push(shortfall);
-    }
-    if (short.length === 0) return;
-    if (Date.now() >= deadline)
-      throw new FormylError(scoresTimeoutMessage(q.timeoutMs, short, q.timeoutName, q.subject));
-    if (!logged) log(scoresWaitingMessage(short));
-    logged = true;
-    await api.pause(SCORES_POLL_MS, q.signal);
-  }
-}
-var onlyScorers = (names, limited = []) => names.some((n) => limited.includes(n)) ? `only the scorers named with --scorer or limited in ${POLICY_FILE} (${names.join(", ")})` : `only the scorers named with --scorer (${names.join(", ")})`;
-async function fetchComparison(api, q, log) {
-  const only = (names) => onlyScorers(names, q.limited ?? []);
-  const shares = q.shares ?? [];
-  const sideOf = (side) => shares.filter((x) => x.side === side).map((x) => `${x.metric}:${String(x.threshold)}`);
-  const [over, under] = [sideOf("over"), sideOf("under")];
-  const keepMetrics = [.../* @__PURE__ */ new Set([...q.keepMetrics ?? [], ...shares.map((x) => x.metric)])];
-  const query = {
-    baseline: q.baseline,
-    candidate: [q.candidate],
-    ...q.level !== void 0 && q.level !== 0.95 ? { level: String(q.level) } : {},
-    ...over.length > 0 ? { over } : {},
-    ...under.length > 0 ? { under } : {}
-  };
-  let narrowed = [];
-  let unknownDropped = false;
-  for (; ; ) {
-    const r = await api.send(
-      "comparing with the baseline",
-      () => api.client.GET("/v1/comparisons", { params: { query } }),
-      { retry: true, pass: [422], ...q.signal ? { signal: q.signal } : {} }
-    );
-    if (r.status === 200)
-      return {
-        comparison: r.body,
-        narrowed,
-        narrowedTo: {
-          ...query.scorer ? { scorers: query.scorer } : {},
-          ...query.metrics === "none" ? { metricsNone: true } : {}
-        }
-      };
-    const body = r.body ?? {};
-    const can = body.narrowWith ?? [];
-    const tooBig = body.error === "comparison_too_large" || body.error === "too_many_metrics";
-    const unknown = (Array.isArray(body.scorers) ? body.scorers : []).map(String);
-    if (body.error === "unknown_scorer" && query.scorer && unknown.length > 0 && !unknownDropped) {
-      unknownDropped = true;
-      const asked = query.scorer;
-      const kept = asked.filter((n) => !unknown.includes(n));
-      narrowed = narrowed.filter((x) => x !== only(asked));
-      if (kept.length > 0) {
-        query.scorer = kept;
-        narrowed.unshift(only(kept));
-      } else delete query.scorer;
-      if (narrowed.length > 0) {
-        log(`neither run has ${unknown.join(", ")}; asking again ${narrowed.join(", ")}`);
-        continue;
-      }
-    }
-    if (tooBig && narrowed.length === 0) {
-      const plan = planNarrowing({ named: q.named, keepMetrics, can });
-      if (plan.scorers) {
-        query.scorer = plan.scorers;
-        narrowed.push(only(plan.scorers));
-      }
-      if (plan.metricsNone) {
-        query.metrics = "none";
-        narrowed.push("without the outputs' metrics (agent_error_rate stays)");
-      }
-      if (narrowed.length > 0) {
-        log(`the comparison is over api's limit (${body.error}); asking again ${narrowed.join(", ")}`);
-        continue;
-      }
-      if (plan.refusal) throw new ApiError(`comparing with the baseline: ${terminalText(plan.refusal)}`, 422, body);
-    }
-    const what = narrowed.length > 0 ? "comparing with the baseline, narrowed" : "comparing with the baseline";
-    throw new ApiError(describeNotComparable(what, r.body) ?? describeRefusal(what, 422, r.body), 422, r.body);
-  }
-}
-var ESTIMATE_TIMEOUT_MS = 1e4;
-var ESTIMATE_BUDGET_MS = 3e4;
-async function askEstimate(api, query, timeoutMs, signal) {
-  const what = "estimating the cases a limit needs";
-  const timeout = new AbortController();
-  let timer;
-  let unlisten = () => {
-  };
-  const late = new Promise((resolve3, reject) => {
-    timer = setTimeout(() => {
-      timeout.abort();
-      resolve3(null);
-    }, timeoutMs);
-    if (!signal) return;
-    const stopped = () => reject(new Interrupted(`${what}: interrupted`));
-    if (signal.aborted) return stopped();
-    signal.addEventListener("abort", stopped, { once: true });
-    unlisten = () => signal.removeEventListener("abort", stopped);
-  });
-  const stop = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
-  const asked = api.send(what, (s) => api.client.GET("/v1/comparisons/estimate", { params: { query }, ...s ? { signal: s } : {} }), {
-    retry: false,
-    signal: stop
-  }).then((r) => usableEstimate(r.body) ? r.body : null);
-  try {
-    return await Promise.race([asked, late]);
-  } catch (e) {
-    if (signal?.aborted) throw e instanceof Interrupted ? e : new Interrupted(`${what}: interrupted`);
-    return null;
-  } finally {
-    clearTimeout(timer);
-    unlisten();
-    asked.catch(() => {
-    });
-  }
-}
-async function fetchLimitEstimates(api, q) {
-  const timeoutMs = q.timeoutMs ?? ESTIMATE_TIMEOUT_MS;
-  const deadline = performance.now() + (q.budgetMs ?? ESTIMATE_BUDGET_MS);
-  const allowed = () => {
-    const left = deadline - performance.now();
-    return left > 0 ? Math.min(timeoutMs, left) : null;
-  };
-  const estimates = {};
-  for (const l of q.limits.filter(asksEstimate)) {
-    const first = allowed();
-    if (first === null) break;
-    const target = "scorer" in l.target ? {
-      scorer: q.comparison.scorers.find((s) => s.presentIn === "both" && s.scorer.name === nameOfTarget(l))?.scorer.id ?? nameOfTarget(l)
-    } : l.share ? { metric: l.target.metric, [l.share.side]: String(l.share.threshold) } : { metric: l.target.metric };
-    const query = {
-      baseline: q.baseline,
-      candidate: q.candidate,
-      ...target,
-      limit: l.limit,
-      ...l.gain === null ? {} : { gain: l.gain },
-      effect: 0,
-      power: 0.8
-    };
-    const fits = (e) => e && estimateFits(l, e) ? e : null;
-    const alone = fits(await askEstimate(api, { ...query, arms: "candidate" }, first, q.signal));
-    let estimate = alone;
-    if (alone && needsBothRuns(alone)) {
-      const second = allowed();
-      estimate = second === null ? null : fits(await askEstimate(api, { ...query, arms: "both" }, second, q.signal));
-    }
-    if (estimate) estimates[limitKey(l.target)] = estimate;
-  }
-  return estimates;
-}
-var nameOfTarget = (l) => "scorer" in l.target ? l.target.scorer : l.target.metric;
-var isNamed2 = (s, named2) => named2.includes(s.scorer.name) || named2.some((n) => n.toLowerCase() === s.scorer.id.toLowerCase());
+// ../../packages/eval-core/src/gate.ts
+var isNamed = (s, named2) => named2.includes(s.scorer.name) || named2.some((n) => n.toLowerCase() === s.scorer.id.toLowerCase());
 function gate(c, named2, opts = {}) {
   const reasons = [];
   const notes = [];
@@ -2863,7 +1805,7 @@ function gate(c, named2, opts = {}) {
       });
   };
   for (const name of named2) {
-    const scorers = c.scorers.filter((s) => isNamed2(s, [name]));
+    const scorers = c.scorers.filter((s) => isNamed(s, [name]));
     const both = scorers.find((s) => s.presentIn === "both");
     const lacking = opts.missing?.find(
       (m) => m.scorer.name === name || m.scorer.id.toLowerCase() === name.toLowerCase()
@@ -2927,183 +1869,6 @@ function gate(c, named2, opts = {}) {
       }
     );
   return { failed: reasons.length > 0, reasons, notes, failures };
-}
-function readRun(r) {
-  const x = r;
-  const d = x?.dataset;
-  if (typeof x?.id !== "string" || typeof x.name !== "string" || !d) return null;
-  if (typeof d.id !== "string" || typeof d.name !== "string" || typeof d.version !== "number") return null;
-  return { id: x.id, name: x.name, dataset: { id: d.id, name: d.name, version: d.version } };
-}
-async function findNearby(api, q) {
-  const nearby = { otherVersion: null, newest: null, running: null };
-  const apart = async (part) => {
-    try {
-      await part();
-    } catch (e) {
-      if (!(e instanceof FormylError) || e instanceof Interrupted || e instanceof UsageError) throw e;
-    }
-  };
-  const isCount = (n) => typeof n === "number" && Number.isInteger(n);
-  await apart(async () => {
-    const onBranch = await api.listRuns({
-      project: q.project,
-      dataset: q.dataset.id,
-      branch: q.branch,
-      status: "finished",
-      limit: 2
-    });
-    const other = onBranch.runs.map(readRun).find(
-      (r) => r !== null && r.id !== q.exclude && r.dataset.id === q.dataset.id && r.dataset.version !== q.dataset.version
-    );
-    if (!other) return;
-    const { datasets } = await api.listDatasets(q.project);
-    const found = datasets.find((d) => d.id === q.dataset.id);
-    const theirs = found?.versions.find((v) => v.number === other.dataset.version);
-    const ours = found?.versions.find((v) => v.number === q.dataset.version);
-    if (found && theirs && ours && isCount(theirs.caseCount) && isCount(ours.caseCount)) {
-      nearby.otherVersion = {
-        runName: other.name,
-        name: other.dataset.name,
-        version: other.dataset.version,
-        caseCount: theirs.caseCount
-      };
-      nearby.running = { id: found.id, name: found.name, version: ours.number, caseCount: ours.caseCount };
-    }
-  });
-  await apart(async () => {
-    const ofThis = await api.listRuns({
-      project: q.project,
-      dataset: q.dataset.id,
-      version: q.dataset.version,
-      status: "finished",
-      limit: 2
-    });
-    const newest = ofThis.runs.map(readRun).find(
-      (r) => r !== null && r.id !== q.exclude && r.dataset.id === q.dataset.id && r.dataset.version === q.dataset.version
-    );
-    if (newest) nearby.newest = { id: newest.id, name: newest.name };
-  });
-  return nearby;
-}
-function otherVersionSentence(o, running) {
-  const t = terminalText;
-  const counts = o.caseCount === running.caseCount ? `with ${casesOf(o.caseCount)} too` : `with ${casesOf(o.caseCount)}, not ${running.caseCount === 1 ? casesOf(1) : running.caseCount}`;
-  return `Its newest finished run there, ${t(o.runName)}, is of ${t(o.name)}@${o.version} ${counts}, and runs of different versions can't be compared.`;
-}
-function actionNoBaselineAdvice(running, branch) {
-  const t = terminalText;
-  return `Run the eval on pushes to ${t(branch)} to make a baseline of ${t(running.name)}@${running.version}, or use baseline: rerun.`;
-}
-var todayUtc = (now = Date.now()) => new Date(now).toISOString().slice(0, 10);
-async function compareWithBaseline(api, q, log) {
-  let info;
-  if (q.baseline.kind === "run") {
-    if (q.baseline.id === q.runId) throw new UsageError("--baseline names this run itself");
-    info = { id: q.baseline.id };
-  } else if (q.baseline.pinned) {
-    info = q.baseline.pinned;
-  } else {
-    const { branch, from } = await defaultBranch(q.cwd, q.env, q.baselineBranch);
-    const found = await findBranchBaseline(api, {
-      project: q.project,
-      datasetId: q.dataset.id,
-      version: q.dataset.version,
-      branch,
-      exclude: q.runId
-    });
-    if (!found)
-      return {
-        found: false,
-        none: `no baseline: ${q.dataset.name}@${q.dataset.version} has no finished run on ${branch} (the default branch, from ${from})`,
-        nearby: await findNearby(api, { project: q.project, dataset: q.dataset, branch, exclude: q.runId })
-      };
-    info = { id: found.id, branch, from };
-  }
-  const signal = q.signal;
-  await waitForScores(
-    api,
-    {
-      runId: q.runId,
-      scorers: q.scorers,
-      timeoutMs: q.scoresTimeoutMs,
-      ...q.scoresTimeoutName ? { timeoutName: q.scoresTimeoutName } : {},
-      ...signal ? { signal } : {}
-    },
-    log
-  );
-  if (q.waitAlso)
-    await waitForScores(
-      api,
-      {
-        runId: q.waitAlso.runId,
-        scorers: q.waitAlso.scorers,
-        timeoutMs: q.scoresTimeoutMs,
-        subject: `the baseline run ${q.waitAlso.runId}`,
-        ...q.scoresTimeoutName ? { timeoutName: q.scoresTimeoutName } : {},
-        ...signal ? { signal } : {}
-      },
-      log
-    );
-  const policy = q.policy ?? null;
-  const limited = limitedNames(policy instanceof PolicyError ? null : policy);
-  const sameScorer = (a, b) => a === b || q.scorers.some((s) => isNamed(s, [a]) && isNamed(s, [b]));
-  const judged2 = [...q.named];
-  for (const name of limited.scorers) if (!judged2.some((n) => sameScorer(n, name))) judged2.push(name);
-  const namedWithoutLimit = q.named.filter((n) => !limited.scorers.some((l) => sameScorer(n, l)));
-  const onRun = q.scorers.filter((s) => isNamed(s, judged2));
-  const missing = await missingScores(api, q.runId, onRun);
-  const fetched = await fetchComparison(
-    api,
-    {
-      baseline: info.id,
-      candidate: q.runId,
-      named: judged2,
-      keepMetrics: limited.metrics.filter((m) => m !== "agent_error_rate"),
-      limited: limited.scorers,
-      shares: limited.shares,
-      ...q.level !== void 0 ? { level: q.level } : {},
-      ...signal ? { signal } : {}
-    },
-    log
-  );
-  const candidate = fetched.comparison.candidates[0];
-  if (!candidate) throw new FormylError("comparing with the baseline: the answer has no candidate");
-  const decision = decide(candidate, {
-    named: q.named,
-    policy,
-    missing,
-    today: q.today ?? todayUtc(),
-    ...q.unsent ? { unsent: q.unsent } : {},
-    ...q.allowUncompared ? { allowUncompared: true } : {},
-    ...q.allowUncomparedName ? { allowUncomparedName: q.allowUncomparedName } : {},
-    project: q.project,
-    trials: trialsOf(fetched.comparison),
-    ...q.sequential ? { sequential: q.sequential } : {}
-  });
-  const asked = q.sequential && !q.sequential.last ? [] : decision.limits.filter(asksEstimate);
-  if (asked.length > 0) log(`estimating how many cases would prove each ${limitWord(asked, true)}`);
-  const estimates = q.sequential && !q.sequential.last ? {} : await fetchLimitEstimates(api, {
-    baseline: info.id,
-    candidate: q.runId,
-    comparison: candidate,
-    limits: decision.limits,
-    ...signal ? { signal } : {}
-  });
-  return {
-    found: true,
-    baseline: info,
-    comparison: fetched.comparison,
-    narrowed: fetched.narrowed,
-    url: comparisonUrl(q.consoleUrl, q.project, info.id, [q.runId], fetched.narrowedTo, q.workspace),
-    missing,
-    gate: decision.gate,
-    decision,
-    judged: judged2,
-    limited: limited.scorers,
-    namedWithoutLimit,
-    estimates
-  };
 }
 
 // ../../packages/eval-core/src/decide.ts
@@ -3517,6 +2282,9 @@ function policyProblem(c, policy, today) {
         return at2("max_increase", `${l.metric} is higher is better, so it takes ${takesLoss(ranged(l))}`);
     }
   }
+  return exceptionProblem(policy, today);
+}
+function exceptionProblem(policy, today) {
   for (const [i, e] of policy.exceptions.entries())
     if (exceptionState(e, today) === "too_long")
       return new PolicyError(
@@ -3753,74 +2521,1414 @@ function planNarrowing(q) {
   const refusal = scorers === null && q.can.includes("metrics=none") && q.keepMetrics.length > 0 ? `the comparison is over api's limit, and leaving out the outputs' metrics would drop ${q.keepMetrics.join(", ")}, which ${POLICY_FILE} limits` : null;
   return { scorers, metricsNone, refusal };
 }
-var ACCEPTANCE_TEXT_LIMIT = 1e3;
-var ACCEPTANCE_FAILURES_LIMIT = 200;
-function capText(text) {
-  if (text.length <= ACCEPTANCE_TEXT_LIMIT) return text;
-  let end = ACCEPTANCE_TEXT_LIMIT - 1;
-  const last = text.charCodeAt(end - 1);
-  if (last >= 55296 && last <= 56319) end--;
-  return `${text.slice(0, end)}\u2026`;
+
+// ../../packages/eval-core/src/choose.ts
+var policyHashText = (text) => (text.startsWith("\uFEFF") ? text.slice(1) : text).replaceAll("\r\n", "\n");
+
+// ../../packages/eval-core/src/engine.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { mkdir, open, readFile as readFile2, rm } from "node:fs/promises";
+import * as os from "node:os";
+import { dirname, join } from "node:path";
+
+// ../../packages/eval-core/src/environment.ts
+import { createHash as createHash3 } from "node:crypto";
+
+// ../../packages/eval-core/src/values.ts
+var OUTPUT_LIMIT_BYTES = 262144;
+var REASON_LIMIT_BYTES = 16384;
+var LABEL_LIMIT_CHARS = 200;
+function holdsNonFinite(value) {
+  const stack = [value];
+  while (stack.length > 0) {
+    const v = stack.pop();
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) return true;
+    } else if (Array.isArray(v)) stack.push(...v);
+    else if (v !== null && typeof v === "object") stack.push(...Object.values(v));
+  }
+  return false;
 }
-function acceptanceOf(d, q) {
-  if (d.colour !== "gray" || d.why === "not_provable") return null;
-  const why = d.why;
-  const first = d.excepted[0]?.exception;
-  const by = why === "accepted" ? { kind: "label", login: d.acceptedBy ?? "" } : why === "exception" ? { kind: "exception", path: d.policyPath ?? POLICY_FILE, line: first?.line ?? null } : null;
-  const failures = [...d.failures, ...d.excepted.map((x) => x.failure)].slice(0, ACCEPTANCE_FAILURES_LIMIT).map((f) => ({ ...f, text: capText(f.text) }));
-  const body = {
-    why,
-    by,
-    pullRequest: q.pullRequest ?? null,
-    baselineRunId: q.baselineRunId ?? null,
-    failures
-  };
-  const keyed = [
-    q.runId,
-    why,
-    q.pullRequest?.headSha ?? null,
-    by,
-    failures.map((f) => ({ target: f.target, kind: f.kind }))
-  ];
-  const idempotencyKey = createHash3("sha256").update(JSON.stringify(keyed), "utf8").digest("hex");
-  return { body, idempotencyKey };
+var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+var MAX_DEPTH = 1e3;
+function textProblem(text) {
+  if (text.includes("\0")) return "a NUL character (U+0000)";
+  if (LONE_SURROGATE.test(text)) return "a lone surrogate (half of a UTF-16 pair)";
+  return null;
+}
+function unstorable(value) {
+  const stack = [[value, 0]];
+  while (stack.length > 0) {
+    const [v, depth] = stack.pop();
+    if (typeof v === "string") {
+      const p = textProblem(v);
+      if (p) return p;
+      continue;
+    }
+    if (v === null || typeof v !== "object") continue;
+    if (depth >= MAX_DEPTH) return `nesting deeper than ${MAX_DEPTH} levels`;
+    if (Array.isArray(v)) {
+      for (const x of v) stack.push([x, depth + 1]);
+      continue;
+    }
+    for (const [k, x] of Object.entries(v)) {
+      const p = textProblem(k);
+      if (p) return `${p} in a key`;
+      if (k === "__proto__") return 'a "__proto__" key';
+      if (k === "constructor" && x !== null && typeof x === "object" && "prototype" in x)
+        return 'a "constructor" key holding "prototype"';
+      stack.push([x, depth + 1]);
+    }
+  }
+  return null;
+}
+function outcomeOf(stdout) {
+  const text = stdout.replace(/\r?\n$/, "");
+  if (text === "") return null;
+  try {
+    const value = JSON.parse(text);
+    return holdsNonFinite(value) ? text : value;
+  } catch {
+    return text;
+  }
+}
+function outputBytes(o) {
+  const outcome2 = o.outcome === null || o.outcome === void 0 ? 0 : Buffer.byteLength(JSON.stringify(o.outcome));
+  return outcome2 + Buffer.byteLength(o.error ?? "") + Buffer.byteLength(JSON.stringify(o.metrics ?? {}));
+}
+var isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+function checkMetrics(value) {
+  if (!isObject(value)) return { problems: ["must hold a JSON object of numbers; left out"] };
+  const metrics = {};
+  const problems = [];
+  for (const [name, v] of Object.entries(value)) {
+    const bad = textProblem(name) ?? (name === "__proto__" ? 'the name "__proto__"' : null);
+    if (bad) problems.push(`metric ${JSON.stringify(name)} has ${bad}, which formyl can't store; left out`);
+    else if (typeof v === "number" && Number.isFinite(v)) metrics[name] = v;
+    else problems.push(`metric ${name} is not a finite number; left out`);
+  }
+  return { metrics, problems };
+}
+function checkScore(entry, scorers) {
+  const name = typeof entry.scorer === "string" ? entry.scorer : JSON.stringify(entry.scorer ?? null);
+  const scorer = scorers.find((s) => s.id === entry.scorer || s.name === entry.scorer);
+  const fail = (why) => ({ problem: `score for ${name}: ${why}; left out` });
+  if (!scorer) return fail("the run has no upload scorer of that name or ID");
+  if (scorer.kind !== "upload")
+    return fail(`${scorer.name} is a ${scorer.kind} scorer, which takes no uploads (only upload scorers do)`);
+  const v = entry.value;
+  const shown2 = typeof v === "number" ? String(v) : JSON.stringify(v ?? null);
+  if (scorer.valueType === "number" && !(typeof v === "number" && Number.isFinite(v)))
+    return fail(`a number scorer takes a finite number, not ${shown2}`);
+  if (scorer.valueType === "boolean" && typeof v !== "boolean")
+    return fail(`a boolean scorer takes true or false, not ${shown2}`);
+  if (scorer.valueType === "label" && !(typeof v === "string" && v.length > 0 && [...v].length <= LABEL_LIMIT_CHARS))
+    return fail(`a label scorer takes a string of 1 to ${LABEL_LIMIT_CHARS} characters, not ${shown2.slice(0, 60)}`);
+  if (typeof v === "string" && textProblem(v))
+    return fail(`the label holds ${textProblem(v)}, which formyl can't store`);
+  const reason = entry.reason ?? null;
+  if (reason !== null && (typeof reason !== "string" || Buffer.byteLength(reason) > REASON_LIMIT_BYTES))
+    return fail(`reason must be a string of at most ${REASON_LIMIT_BYTES / 1024} KiB`);
+  if (reason !== null && textProblem(reason))
+    return fail(`the reason holds ${textProblem(reason)}, which formyl can't store`);
+  return { score: { scorer: scorer.name, value: v, reason } };
+}
+function checkScores(value, scorers) {
+  const list2 = Array.isArray(value) ? value : isObject(value) && !("scorer" in value) ? Object.entries(value).map(([scorer, v]) => ({ scorer, value: v })) : void 0;
+  if (!list2) return { problems: [] };
+  const scores = [];
+  const problems = [];
+  for (const entry of list2) {
+    if (!isObject(entry)) {
+      problems.push(`a score must be an object { scorer, value, reason? }, not ${JSON.stringify(entry)}; left out`);
+      continue;
+    }
+    const checked = checkScore(entry, scorers);
+    if ("problem" in checked) problems.push(checked.problem);
+    else if (scores.some((s) => s.scorer === checked.score.scorer))
+      problems.push(`score for ${checked.score.scorer} given twice; the first kept`);
+    else scores.push(checked.score);
+  }
+  return { scores, problems };
+}
+var METADATA_LIMIT_BYTES = 65536;
+function checkRunMetadata(value, what) {
+  if (!isObject(value)) throw new UsageError(`${what} must be an object`);
+  let nonFinite = false;
+  let text;
+  try {
+    text = JSON.stringify(value, (_key, v) => {
+      if (typeof v === "number" && !Number.isFinite(v)) nonFinite = true;
+      return v;
+    });
+  } catch (e) {
+    throw new UsageError(`${what} can't be sent as JSON (${String(e.message).split("\n")[0]})`);
+  }
+  if (nonFinite) throw new UsageError(`${what} holds a number that isn't finite, which JSON can't hold`);
+  const sent = JSON.parse(text);
+  const bad = unstorable(sent);
+  if (bad) throw new UsageError(`${what} holds ${bad}, which formyl can't store`);
+  const bytes = Buffer.byteLength(text);
+  if (bytes > METADATA_LIMIT_BYTES)
+    throw new UsageError(`${what} is ${bytes} bytes, over api's ${METADATA_LIMIT_BYTES / 1024} KiB`);
+  return sent;
 }
 
-// ../../packages/eval-core/src/acceptances.ts
-var GRAY_WORDS = {
-  accepted: "accepted by the label",
-  exception: "passed by an exception",
-  no_baseline: "no baseline",
-  warn_mode: "warn mode"
-};
-async function recordAcceptance(api, runId, d, q = {}) {
-  const made = acceptanceOf(d, {
+// ../../packages/eval-core/src/environment.ts
+var FORMYL_ENVIRONMENT_KEY = "formyl.environment";
+var FORMYL_KEYS = [
+  "client",
+  "clientVersion",
+  "os",
+  "arch",
+  "cpus",
+  "runtime",
+  "runtimeVersion",
+  "concurrency",
+  "trials",
+  "uncommitted",
+  "machine"
+];
+var NAME_RULE = /^[a-z][a-z0-9_.-]{0,63}$/;
+var MAX_KEYS = 50;
+var VALUE_LIMIT_CHARS = 200;
+var ENV_PREFIX = "FORMYL_ENV_";
+var CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+var isObject2 = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+function nameProblem(name) {
+  if (FORMYL_KEYS.includes(name)) return `is one of formyl's own keys; name it something else, such as \`${name}_name\``;
+  if (!NAME_RULE.test(name)) return "must match ^[a-z][a-z0-9_.-]{0,63}$ (lowercase, at most 64 characters)";
+  return null;
+}
+function stringProblem(v) {
+  if (CONTROL.test(v)) return "holds a control character";
+  const problem = textProblem(v);
+  return problem ? `holds ${problem}, which formyl can't store` : null;
+}
+function checkTeamEnvironment(value, what, variablesIncluded = false) {
+  if (!isObject2(value)) throw new UsageError(`${what} must be an object`);
+  const entries = Object.entries(value);
+  if (entries.length > MAX_KEYS)
+    throw new UsageError(
+      `${what} holds ${entries.length} keys${variablesIncluded ? " (FORMYL_ENV_* variables included)" : ""}, at most ${MAX_KEYS}`
+    );
+  const team = {};
+  for (const [key, v] of entries) {
+    const bad = nameProblem(key);
+    if (bad) throw new UsageError(`${what} key \`${key}\` ${bad}`);
+    const mustBe = `${what} value for \`${key}\` must be a string of 1 to ${VALUE_LIMIT_CHARS} characters or a finite number`;
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) throw new UsageError(mustBe);
+    } else if (typeof v === "string") {
+      if (v === "" || [...v].length > VALUE_LIMIT_CHARS) throw new UsageError(mustBe);
+      const problem = stringProblem(v);
+      if (problem) throw new UsageError(`${what} value for \`${key}\` ${problem}`);
+    } else throw new UsageError(mustBe);
+    team[key] = v;
+  }
+  return team;
+}
+function teamEnvironmentFromEnv(env) {
+  const team = {};
+  for (const [variable, v] of Object.entries(env)) {
+    if (!variable.startsWith(ENV_PREFIX) || v === void 0 || v === "") continue;
+    const key = variable.slice(ENV_PREFIX.length).toLowerCase();
+    const bad = nameProblem(key);
+    if (bad) throw new UsageError(`${variable}: key \`${key}\` ${bad}`);
+    if ([...v].length > VALUE_LIMIT_CHARS)
+      throw new UsageError(`${variable}: value must be at most ${VALUE_LIMIT_CHARS} characters`);
+    const problem = stringProblem(v);
+    if (problem) throw new UsageError(`${variable}: value ${problem}`);
+    team[key] = v;
+  }
+  return team;
+}
+function hostHash(hostname2) {
+  return createHash3("sha256").update(hostname2).digest("hex");
+}
+function withEnvironment(metadata, record) {
+  if (metadata && Object.hasOwn(metadata, FORMYL_ENVIRONMENT_KEY))
+    throw new UsageError(`metadata key \`${FORMYL_ENVIRONMENT_KEY}\` is formyl's own`);
+  return checkRunMetadata({ ...metadata, [FORMYL_ENVIRONMENT_KEY]: record }, "metadata");
+}
+function storedEnvironment(metadata) {
+  if (!isObject2(metadata)) return null;
+  const r = metadata[FORMYL_ENVIRONMENT_KEY];
+  if (!isObject2(r) || r.v !== 1 || !isObject2(r.team)) return null;
+  const formyl = r.formyl === void 0 ? {} : r.formyl;
+  if (!isObject2(formyl)) return null;
+  const scalar = (v) => typeof v === "string" || typeof v === "boolean" || typeof v === "number" && Number.isFinite(v);
+  if (!Object.values(formyl).every(scalar)) return null;
+  if (!Object.values(r.team).every((v) => typeof v === "string" || typeof v === "number" && Number.isFinite(v)))
+    return null;
+  const team = {};
+  for (const [k, v] of Object.entries(r.team)) if (nameProblem(k) === null) team[k] = v;
+  return { v: 1, formyl, team };
+}
+function environmentChanges(stored, now) {
+  if (stored === null) return null;
+  const out = [];
+  const add = (a, b, key) => {
+    const x = Object.hasOwn(a, key) ? a[key] : void 0;
+    const y = Object.hasOwn(b, key) ? b[key] : void 0;
+    if (x === void 0 ? y === void 0 : y !== void 0 && String(x) === String(y)) return;
+    out.push({ key, was: x ?? null, now: y ?? null });
+  };
+  const was = stored.formyl ?? {};
+  const current = now.formyl ?? {};
+  if (Object.keys(was).length > 0 && Object.keys(current).length > 0) {
+    for (const key of FORMYL_KEYS) if (key !== "machine") add(was, current, key);
+  }
+  for (const key of [.../* @__PURE__ */ new Set([...Object.keys(stored.team), ...Object.keys(now.team)])].sort())
+    add(stored.team, now.team, key);
+  return out;
+}
+function resumeEnvironmentWarning(runName2, changes, role) {
+  const value = (v) => v === null ? "(none)" : String(v);
+  const what = changes.map((c) => `${c.key} ${value(c.was)} \u2192 ${value(c.now)}`).join(", ");
+  const run = role ? `the ${role} run ${runName2}` : `run ${runName2}`;
+  return `warning: resuming ${run} in a different environment from the one it was made in: ${what}`;
+}
+
+// ../../packages/eval-core/src/git.ts
+import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+function git(cwd, args, env) {
+  return new Promise((done) => {
+    execFile(
+      "git",
+      args,
+      { cwd, timeout: 5e3, ...env ? { env: { ...process.env, ...env } } : {} },
+      (error, stdout) => done(error ? null : stdout.trim())
+    );
+  });
+}
+async function gitInfo(cwd, env) {
+  const commit = await git(cwd, ["rev-parse", "HEAD"]) || null;
+  const branch = await git(cwd, ["symbolic-ref", "--short", "-q", "HEAD"]) || env.GITHUB_HEAD_REF || (env.GITHUB_REF_TYPE === "branch" ? env.GITHUB_REF_NAME : void 0) || null;
+  return { commit, branch };
+}
+async function gitUncommitted(cwd) {
+  const status = await git(cwd, ["status", "--porcelain", "--untracked-files=no"], { GIT_OPTIONAL_LOCKS: "0" });
+  if (status === null) return null;
+  return status !== "";
+}
+async function defaultBranch(cwd, env, flag) {
+  if (flag) return { branch: flag, from: "--baseline-branch" };
+  const remote = await git(cwd, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]);
+  if (remote?.startsWith("origin/")) return { branch: remote.slice("origin/".length), from: "origin/HEAD" };
+  if (env.GITHUB_EVENT_PATH) {
+    try {
+      const event = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, "utf8"));
+      const branch = event.repository?.default_branch;
+      if (typeof branch === "string" && branch) return { branch, from: "the GitHub event's repository.default_branch" };
+    } catch {
+    }
+  }
+  return { branch: "main", from: "the default, main" };
+}
+
+// ../../packages/eval-core/src/pair.ts
+import { randomBytes, randomUUID } from "node:crypto";
+var RUN_PAIR_KEY = "formyl.pairing";
+var RUN_PAIR_RULE = "alternate-v1";
+function pairRunAloneMessage(runId, record, hint) {
+  return `run ${runId} is the ${record.role} of pair ${record.id}, and one run of a pair isn't resumed alone: ` + (hint ? `resume the pair with ${hint}` : "resume the pair, with the baseline's command as well as the candidate's");
+}
+function splitCasesLine(n) {
+  return n === 1 ? "1 case had one version run before the interruption and the other after it, so its latency may not compare fairly." : `${n} cases had one version run before the interruption and the other after it, so their latency may not compare fairly.`;
+}
+var notAPairMessage = (runId) => `run ${runId} isn't one of a pair, so it can't be resumed as one: resume it on its own, without the baseline's command`;
+var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var SEED = /^[0-9a-f]{32}$/;
+function newRunPair() {
+  return { id: randomUUID(), seed: randomBytes(16).toString("hex") };
+}
+function withRunPair(metadata, record) {
+  refuseRunPairKey(metadata);
+  return checkRunMetadata({ ...metadata, [RUN_PAIR_KEY]: record }, "metadata");
+}
+function refuseRunPairKey(metadata) {
+  if (metadata && Object.hasOwn(metadata, RUN_PAIR_KEY))
+    throw new UsageError(`metadata key \`${RUN_PAIR_KEY}\` is formyl's own`);
+}
+function runPairOf(metadata) {
+  if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) return null;
+  const r = metadata[RUN_PAIR_KEY];
+  if (r === null || typeof r !== "object" || Array.isArray(r)) return null;
+  const { id, role, rule, seed } = r;
+  if (typeof id !== "string" || !UUID.test(id)) return null;
+  if (role !== "baseline" && role !== "candidate") return null;
+  if (rule !== RUN_PAIR_RULE) return null;
+  if (typeof seed !== "string" || !SEED.test(seed)) return null;
+  return { id, role, rule, seed };
+}
+async function findRunPair(api, project, detail, record) {
+  const other = record.role === "baseline" ? "candidate" : "baseline";
+  const what = `run ${detail.id} is the ${record.role} of pair ${record.id}`;
+  const version = `${detail.dataset.name}@${detail.dataset.version}`;
+  let found = null;
+  for (const status of ["running", "finished"]) {
+    for await (const r of paged(
+      (cursor) => api.listRuns({
+        project,
+        dataset: detail.dataset.id,
+        version: detail.dataset.version,
+        status,
+        limit: 200,
+        ...cursor ? { cursor } : {}
+      }),
+      (a) => a.runs
+    )) {
+      const theirs = runPairOf(r.metadata);
+      if (r.id !== detail.id && theirs?.id === record.id && theirs.role === other) {
+        found = { id: r.id, record: theirs };
+        break;
+      }
+    }
+    if (found) break;
+  }
+  if (!found)
+    throw new UsageError(
+      `${what}, and its ${other} run isn't among ${version}'s running or finished runs (a failed or deleted run can't be resumed): start a new pair`
+    );
+  if (found.record.seed !== record.seed)
+    throw new UsageError(`${what}, and its ${other} run ${found.id} has another seed: start a new pair`);
+  const partner = await api.getRun(found.id);
+  if (partner.trials !== detail.trials)
+    throw new UsageError(
+      `${what}, and its ${other} run ${partner.id} has ${partner.trials} trials a case, not ${detail.trials}: start a new pair`
+    );
+  return record.role === "baseline" ? { baseline: detail, candidate: partner } : { baseline: partner, candidate: detail };
+}
+
+// ../../packages/eval-core/src/sequential-record.ts
+var SEQUENTIAL_KEY = "formyl.sequential";
+function sequentialRecord(budget, cases, seed) {
+  const cut3 = Math.min(budget, cases);
+  if (cut3 < MIN_BUDGET) return null;
+  const { looks, levels } = sequentialPlan(cut3);
+  return { v: 1, rule: SEQUENTIAL_RULE, budget: cut3, looks, levels, seed };
+}
+function refuseSequentialKey(metadata) {
+  if (metadata && Object.hasOwn(metadata, SEQUENTIAL_KEY))
+    throw new UsageError(`metadata key \`${SEQUENTIAL_KEY}\` is formyl's own`);
+}
+function withSequential(metadata, record) {
+  refuseSequentialKey(metadata);
+  return checkRunMetadata({ ...metadata, [SEQUENTIAL_KEY]: record }, "metadata");
+}
+var isWhole = (x) => typeof x === "number" && Number.isInteger(x);
+function sequentialOf(run) {
+  const m = run.metadata;
+  if (m === null || typeof m !== "object" || Array.isArray(m)) return null;
+  const r = m[SEQUENTIAL_KEY];
+  if (r === null || typeof r !== "object" || Array.isArray(r)) return null;
+  const { v, rule, budget, looks, levels, seed } = r;
+  if (v !== 1 || rule !== SEQUENTIAL_RULE || !isWhole(budget) || budget < MIN_BUDGET) return null;
+  if (!Array.isArray(looks) || looks.length !== LOOKS || !looks.every(isWhole)) return null;
+  if (!looks.every((n, i) => i === 0 || n > looks[i - 1]) || looks[LOOKS - 1] !== budget) return null;
+  if (!Array.isArray(levels) || levels.length !== LOOKS) return null;
+  if (!levels.every((l) => typeof l === "number" && l > 0 && l < 1)) return null;
+  if (typeof seed !== "string" || seed === "") return null;
+  return { v: 1, rule: SEQUENTIAL_RULE, budget, looks: [...looks], levels: [...levels], seed };
+}
+
+// ../../packages/eval-core/src/engine.ts
+var DEFAULT_BATCH = { outputs: 50, bytes: 4 * 1024 * 1024, ms: 2e3 };
+var RESERVE_LIMIT = 2e3;
+var SCORES_LIMIT = 1e4;
+var ERROR_LIMIT_CHARS = 8192;
+function cutText(text, max) {
+  if (text.length <= max) return text;
+  const cut3 = text.slice(0, max);
+  return /[\uD800-\uDBFF]$/.test(cut3) ? cut3.slice(0, -1) : cut3;
+}
+function completedOutput(job, o, what) {
+  let { outcome: outcome2, error } = o;
+  const { metrics } = o;
+  const bad = outcome2 === null ? null : unstorable(outcome2);
+  if (bad) {
+    outcome2 = null;
+    error = `${what} holds ${bad}, which formyl can't store; not kept${error ? `
+${error}` : ""}`;
+  }
+  const base = {
+    caseKey: job.caseKey,
+    trial: job.trial,
+    startedAt: o.startedAt.toISOString(),
+    finishedAt: o.finishedAt.toISOString(),
+    ...metrics ? { metrics } : {}
+  };
+  if (outputBytes({ outcome: outcome2, error, ...metrics ? { metrics } : {} }) > OUTPUT_LIMIT_BYTES) {
+    outcome2 = null;
+    error = `the outcome, its error and metrics are over ${OUTPUT_LIMIT_BYTES / 1024} KiB, api's limit for an output; not kept`;
+  }
+  return error === null ? { ...base, status: "ok", outcome: outcome2 } : { ...base, status: "error", outcome: outcome2, error: cutText(error, ERROR_LIMIT_CHARS) };
+}
+function storableText(text, what) {
+  const bad = textProblem(text);
+  return bad ? `(${what} not kept: it holds ${bad}, which formyl can't store)` : text;
+}
+var pairKey = (caseKey, trial) => `${caseKey}\0${trial}`;
+async function findDataset(api, project, wanted) {
+  const { datasets } = await api.listDatasets(project);
+  const dataset = datasets.find((d) => d.name === wanted.name || d.id === wanted.name);
+  if (!dataset) throw new UsageError(`project ${project} has no dataset named ${JSON.stringify(wanted.name)}`);
+  const number = wanted.version ?? Math.max(0, ...dataset.versions.map((v) => v.number));
+  const version = dataset.versions.find((v) => v.number === number);
+  if (!version) throw new UsageError(`dataset ${dataset.name} has no version ${number}`);
+  return { id: dataset.id, name: dataset.name, version: version.number, caseCount: version.caseCount };
+}
+var UUID2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var JUDGE_TRIALS = { min: 1, max: 5, default: 1 };
+function judgeTrialsOf(config) {
+  const t = config !== null && typeof config === "object" && !Array.isArray(config) ? config.trials : void 0;
+  return typeof t === "number" && Number.isInteger(t) && t >= JUDGE_TRIALS.min && t <= JUDGE_TRIALS.max ? t : JUDGE_TRIALS.default;
+}
+var runScorerOf = (s) => ({
+  id: s.id,
+  name: s.name,
+  kind: s.kind,
+  valueType: s.valueType,
+  ...s.kind === "judge" ? { judgeTrials: judgeTrialsOf(s.config) } : {}
+});
+var pairwiseScorerMessage = (scorers) => `${scorers.map((s) => s.name).join(", ")}: a pairwise scorer, which judges two finished runs side by side, never one run, so a run can't be scored by it. Once this run and its baseline are finished, pair them: ` + scorers.map((s) => `formyl pairings create --baseline <runId> --candidate <runId> --scorer ${s.id}`).join("; ");
+var archivedScorerMessage = (project, name, id) => `project ${project}'s scorer ${JSON.stringify(name)} is archived, so new runs can't use it. An owner can unarchive it on the console's Scorers page, or with: formyl scorers unarchive ${id}`;
+async function resolveScorers(api, project, wanted) {
+  const found = [];
+  let all;
+  const listed3 = (name, archived) => collect(
+    paged(
+      (c) => api.listScorers(project, name, c, archived),
+      (a) => a.scorers
+    )
+  );
+  for (const want of wanted) {
+    let scorer;
+    if (UUID2.test(want)) {
+      all ??= await listed3(void 0, true);
+      scorer = all.find((s) => s.id.toLowerCase() === want.toLowerCase());
+    } else {
+      scorer = (await listed3(want, false)).filter((s) => !s.archivedAt).at(-1);
+      if (!scorer) scorer = (await listed3(want, true)).at(-1);
+    }
+    if (!scorer)
+      throw new UsageError(
+        `project ${project} has no scorer ${JSON.stringify(want)}. Make one for the scores your command writes with: formyl scorers create --project ${project} --name ${want} --kind upload --value-type number`
+      );
+    if (scorer.archivedAt) throw new UsageError(archivedScorerMessage(project, scorer.name, scorer.id));
+    if (!found.some((s) => s.id === scorer.id)) found.push(runScorerOf(scorer));
+  }
+  return found;
+}
+async function collect(items) {
+  const all = [];
+  for await (const item of items) all.push(item);
+  return all;
+}
+function defaultRunName(git3, now) {
+  if (git3.commit) return `${git3.branch ?? "detached"}@${git3.commit.slice(0, 7)}`;
+  return `eval ${now.toISOString().slice(0, 19).replace("T", " ")}`;
+}
+var runUrl = (consoleUrl, project, runId, workspace) => `${consoleUrl.replace(/\/+$/, "")}/w/${encodeURIComponent(project)}/runs/${runId}` + (workspace ? `?w=${encodeURIComponent(workspace)}` : "");
+var comparisonUrl = (consoleUrl, project, baselineId, candidateIds, narrowedTo = {}, workspace) => `${consoleUrl.replace(/\/+$/, "")}/w/${encodeURIComponent(project)}/compare?baseline=${encodeURIComponent(baselineId)}&candidates=${candidateIds.map(encodeURIComponent).join(",")}` + (narrowedTo.metricsNone ? "&metrics=none" : "") + (narrowedTo.scorers ?? []).map((s) => `&scorer=${encodeURIComponent(s)}`).join("") + (workspace ? `&w=${encodeURIComponent(workspace)}` : "");
+var journalPath = (cwd, runId) => join(cwd, ".formyl", "runs", `${runId}.scores.jsonl`);
+function createBatcher(api, runId, limits, onFailure, journal) {
+  let pending = [];
+  let bytes = 0;
+  let timer;
+  let chain = Promise.resolve();
+  let failure;
+  let journaling = journal !== void 0;
+  const keep = async (scores) => {
+    if (!journal || !journaling || scores.length === 0) return;
+    try {
+      await mkdir(dirname(journal.path), { recursive: true });
+      const file = await open(journal.path, "a+");
+      try {
+        const { size } = await file.stat();
+        if (size > 0) {
+          const last = Buffer.alloc(1);
+          await file.read(last, 0, 1, size - 1);
+          if (last[0] !== 10) await file.write("\n");
+        }
+        for (const x of scores) await file.write(`${JSON.stringify(x)}
+`);
+      } finally {
+        await file.close();
+      }
+    } catch (e) {
+      const code2 = e.code;
+      if (code2 !== "EROFS" && code2 !== "EACCES" && code2 !== "EPERM") throw e;
+      journaling = false;
+      journal.warn(
+        `can't write the score journal ${journal.path} (${code2}): going on without it, so scores lost before their upload are not sent by --resume (the gate still fails on missing scores)`
+      );
+    }
+  };
+  const send = async (items) => {
+    const scores = items.flatMap(
+      (i) => i.scores.map((s) => ({
+        caseKey: i.output.caseKey,
+        trial: i.output.trial,
+        scorer: s.scorer,
+        value: s.value,
+        ...s.reason === null ? {} : { reason: s.reason }
+      }))
+    );
+    await keep(scores);
+    await api.completeOutputs(
+      runId,
+      items.map((i) => i.output),
+      randomUUID2()
+    );
+    for (let i = 0; i < scores.length; i += SCORES_LIMIT)
+      await api.uploadScores(runId, scores.slice(i, i + SCORES_LIMIT), randomUUID2());
+  };
+  const flush = () => {
+    if (timer) clearTimeout(timer);
+    timer = void 0;
+    const items = pending;
+    pending = [];
+    bytes = 0;
+    if (items.length > 0 && !failure)
+      chain = chain.then(() => failure ? void 0 : send(items)).catch((e) => {
+        failure ??= e;
+        onFailure(e);
+      });
+    return chain;
+  };
+  return {
+    add(item) {
+      pending.push(item);
+      bytes += outputBytes(item.output);
+      if (pending.length >= limits.outputs || bytes >= limits.bytes) void flush();
+      else timer ??= setTimeout(() => void flush(), limits.ms);
+    },
+    /** Sends what is pending and waits for every batch; throws the first batch that failed. */
+    async drain() {
+      await flush();
+      if (failure) throw failure;
+    }
+  };
+}
+async function reserveOutputs(api, runId, pairs) {
+  const { outputs } = await api.createOutputs(
     runId,
-    ...q.pullRequest ? { pullRequest: q.pullRequest } : {},
-    ...q.baselineRunId ? { baselineRunId: q.baselineRunId } : {}
+    pairs.map((p) => ({ caseKey: p.caseKey, trial: p.trial }))
+  );
+  return pairs.map((_, j) => {
+    const ref = outputs[j];
+    if (!ref) throw new FormylError("reserving outputs: the answer is missing outputs");
+    return ref.id;
   });
-  if (!made) return;
-  const log = q.log ?? (() => {
-  });
-  const unrecorded = `this result (gray: ${GRAY_WORDS[made.body.why] ?? made.body.why}) wasn't recorded on the run`;
-  let answer;
+}
+function createTally(log, todo, before, batcher, label = "") {
+  const counts = { ran: 0, ok: 0, errors: 0, before };
+  const problems = [];
+  let shownErrors = 0;
+  let lastProgress = Date.now();
+  return {
+    counts,
+    add(job, done) {
+      for (const text of done.problems) problems.push({ caseKey: job.caseKey, trial: job.trial, text });
+      const { output } = done;
+      counts.ran++;
+      if (output.status === "ok") counts.ok++;
+      else {
+        counts.errors++;
+        if (shownErrors++ < 5) log(`${label}${job.caseKey}/${job.trial}: ${(output.error ?? "").split("\n")[0]}`);
+        else if (shownErrors === 6) log(`${label}(more errors are not shown here; the run has them all)`);
+      }
+      if (Date.now() - lastProgress > 5e3 || counts.ran === todo) {
+        lastProgress = Date.now();
+        log(`${label}${counts.ran} of ${todo} outputs run (${counts.errors} errors)`);
+      }
+      batcher.add({ output, scores: done.scores });
+    },
+    /** The problems, by case key and trial, each named `<caseKey>/<trial>: `. */
+    problems() {
+      problems.sort((a, b) => a.caseKey === b.caseKey ? a.trial - b.trial : a.caseKey < b.caseKey ? -1 : 1);
+      return problems.map((p) => `${p.caseKey}/${p.trial}: ${p.text}`);
+    }
+  };
+}
+async function missingScores(api, runId, scorers) {
+  if (scorers.length === 0) return [];
+  const ok = /* @__PURE__ */ new Set();
+  for await (const o of paged(
+    (c) => api.listOutputs(runId, c),
+    (a) => a.outputs
+  ))
+    if (o.status === "ok") ok.add(o.id);
+  const counts = [];
+  for (const scorer of scorers) {
+    const scored = /* @__PURE__ */ new Set();
+    for await (const x of paged(
+      (c) => api.listScores(runId, scorer.id, c),
+      (a) => a.scores
+    ))
+      if (ok.has(x.outputId)) scored.add(x.outputId);
+    counts.push({ scorer, ok: ok.size, missing: ok.size - scored.size });
+  }
+  return counts;
+}
+async function resendJournal(api, runId, path, completed, scorers) {
+  let text;
   try {
-    answer = await api.createAcceptance(runId, made.body, made.idempotencyKey, q.signal);
+    text = await readFile2(path, "utf8");
+  } catch {
+    return 0;
+  }
+  const have = /* @__PURE__ */ new Set();
+  for (const scorer of scorers.filter((x) => x.kind === "upload"))
+    for await (const x of paged(
+      (c) => api.listScores(runId, scorer.id, c),
+      (a) => a.scores
+    ))
+      have.add(`${x.caseKey}\0${x.trial}\0${scorer.name}`);
+  const latest = /* @__PURE__ */ new Map();
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    let x;
+    try {
+      x = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    latest.set(`${x.caseKey}\0${x.trial}\0${x.scorer}`, x);
+  }
+  const send = [...latest.entries()].filter(
+    ([key, x]) => completed.has(pairKey(x.caseKey, x.trial)) && !have.has(key) && scorers.some((s) => s.kind === "upload" && s.name === x.scorer)
+  ).map(([, x]) => x);
+  for (let i = 0; i < send.length; i += SCORES_LIMIT)
+    await api.uploadScores(runId, send.slice(i, i + SCORES_LIMIT), randomUUID2());
+  return send.length;
+}
+var isNamed2 = (s, named2) => named2.includes(s.name) || named2.some((n) => n.toLowerCase() === s.id.toLowerCase());
+function refusePairwise(scorers, named2) {
+  const pairwise = scorers.filter((s) => s.valueType === "preference" && isNamed2(s, named2));
+  if (pairwise.length > 0) throw new UsageError(pairwiseScorerMessage(pairwise));
+}
+async function newRunParts(api, project, wanted, named2, checkScorers) {
+  const dataset = await findDataset(api, project, wanted);
+  if (dataset.caseCount === 0)
+    throw new UsageError(`${dataset.name}@${dataset.version} has no cases: add some before running it`);
+  const scorers = await resolveScorers(api, project, named2);
+  refusePairwise(scorers, named2);
+  checkScorers?.(scorers);
+  return { dataset, scorers };
+}
+async function environmentRecord(input2, deps) {
+  const fromEnv = teamEnvironmentFromEnv(deps.env);
+  const team = checkTeamEnvironment(
+    { ...fromEnv, ...input2.environment },
+    "environment",
+    Object.keys(fromEnv).length > 0
+  );
+  const bun = process.versions.bun;
+  const cpus2 = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
+  const uncommitted = await gitUncommitted(deps.cwd);
+  const formyl = {
+    client: deps.client.name,
+    clientVersion: deps.client.version,
+    os: process.platform,
+    arch: process.arch,
+    ...cpus2 > 0 ? { cpus: cpus2 } : {},
+    runtime: bun ? "bun" : "node",
+    runtimeVersion: bun ?? process.versions.node,
+    concurrency: input2.concurrency,
+    trials: input2.trials ?? 1,
+    ...uncommitted === null ? {} : { uncommitted },
+    machine: hostHash((deps.hostname ?? os.hostname)())
+  };
+  return { v: 1, formyl, team };
+}
+async function resumedScorers(api, project, detail, named2, checkScorers) {
+  const projectScorers = await collect(
+    paged(
+      (c) => api.listScorers(project, void 0, c, true),
+      (a) => a.scorers
+    )
+  );
+  const scorers = projectScorers.filter((s) => detail.scorers.includes(s.id)).map(runScorerOf);
+  const others = named2.filter((n) => !scorers.some((s) => isNamed2(s, [n])));
+  refusePairwise(
+    others.flatMap((n) => {
+      const s = projectScorers.filter((x) => isNamed2(x, [n])).at(-1);
+      return s ? [runScorerOf(s)] : [];
+    }),
+    others
+  );
+  checkScorers?.(scorers);
+  return scorers;
+}
+function refuseOtherDataset(wanted, detail) {
+  if (wanted && (wanted.name !== detail.dataset.name && wanted.name !== detail.dataset.id || wanted.version !== void 0 && wanted.version !== detail.dataset.version))
+    throw new UsageError(
+      `run ${detail.id} is of ${detail.dataset.name}@${detail.dataset.version}, not ${wanted.name}${wanted.version ? `@${wanted.version}` : ""}`
+    );
+}
+async function warnResumedEnvironment(input2, deps, runs) {
+  const stored = runs.flatMap(({ run, role }) => {
+    const record = storedEnvironment(run.metadata);
+    return record === null ? [] : [{ run, role, record }];
+  });
+  const [first] = stored;
+  if (first === void 0) return;
+  let now;
+  try {
+    now = await environmentRecord({ ...input2, trials: first.run.trials }, deps);
   } catch (e) {
-    if (!(e instanceof FormylError)) throw e;
-    log(`warning: ${unrecorded}: ${e.message}`);
+    if (!(e instanceof UsageError)) throw e;
+    deps.log(`warning: the environment isn't compared with the run's: ${e.message}`);
     return;
   }
-  const body = answer.body ?? {};
-  const code2 = typeof body.error === "string" ? body.error : void 0;
-  if (answer.status === 404)
-    log(
-      `note: ${unrecorded}: api answered 404 ${code2 ?? "not_found"}; an api before public-api 1.38.0 doesn't record results that passed without proof`
+  for (const { run, role, record } of stored) {
+    const changes = environmentChanges(record, now) ?? [];
+    if (changes.length > 0) deps.log(resumeEnvironmentWarning(run.name, changes, role));
+  }
+}
+async function completedPairs(api, runId) {
+  const done = /* @__PURE__ */ new Set();
+  for await (const o of paged(
+    (c) => api.listOutputs(runId, c),
+    (a) => a.outputs
+  ))
+    if (o.status !== null) done.add(pairKey(o.caseKey, o.trial));
+  return done;
+}
+async function runEvaluation(input2, deps) {
+  const { api, log } = deps;
+  const { project } = input2;
+  let run;
+  let dataset;
+  let scorers;
+  let before = 0;
+  const completed = /* @__PURE__ */ new Set();
+  if (input2.resume) {
+    const detail = await api.getRun(input2.resume);
+    const runPair = runPairOf(detail.metadata);
+    if (runPair) throw new UsageError(pairRunAloneMessage(detail.id, runPair, deps.pairResumeHint?.(detail.id)));
+    refuseOtherDataset(input2.dataset, detail);
+    if (detail.status === "finished" && !input2.continuing)
+      log(`run ${detail.name} is finished; running the outputs it is missing, if any`);
+    run = detail;
+    dataset = await findDataset(api, project, { name: detail.dataset.id, version: detail.dataset.version });
+    scorers = await resumedScorers(api, project, detail, input2.scorers, deps.checkScorers);
+    for (const k of await completedPairs(api, detail.id)) completed.add(k);
+    before = completed.size;
+    if (before < dataset.caseCount * detail.trials && !input2.continuing)
+      await warnResumedEnvironment(input2, deps, [{ run: detail }]);
+  } else {
+    if (!input2.dataset) throw new UsageError("--dataset is required (or --resume <runId>)");
+    ({ dataset, scorers } = await newRunParts(api, project, input2.dataset, input2.scorers, deps.checkScorers));
+    refuseRunPairKey(input2.metadata);
+    const own = input2.sequentialRecord ? withSequential(input2.metadata, input2.sequentialRecord) : input2.metadata;
+    if (!input2.sequentialRecord) refuseSequentialKey(input2.metadata);
+    const metadata = withEnvironment(own, await environmentRecord(input2, deps));
+    run = await api.createRun({
+      project,
+      dataset: dataset.id,
+      version: dataset.version,
+      name: input2.name ?? defaultRunName(deps.git, /* @__PURE__ */ new Date()),
+      trials: input2.trials ?? 1,
+      scorers: scorers.map((s) => s.id),
+      metadata,
+      ...input2.promptVersion ? { promptVersion: input2.promptVersion } : {},
+      git: deps.git,
+      source: deps.source
+    });
+  }
+  const workspace = deps.workspace === void 0 ? await api.workspacePublicId() : deps.workspace;
+  const url = runUrl(deps.consoleUrl, project, run.id, workspace);
+  const total = (input2.only ? Math.min(input2.only.size, dataset.caseCount) : dataset.caseCount) * run.trials;
+  if (!input2.continuing) {
+    log(`run ${run.name} (${run.id}) of ${dataset.name}@${dataset.version}: ${url}`);
+    if (before > 0) log(`resuming: ${before} of ${total} outputs were completed before`);
+  }
+  const withUrl = async (p) => {
+    try {
+      return await p;
+    } catch (e) {
+      if (e instanceof FormylError) {
+        e.runUrl ??= url;
+        e.runId ??= run.id;
+      }
+      throw e;
+    }
+  };
+  if (input2.resume) {
+    const resent = await withUrl(resendJournal(api, run.id, journalPath(deps.cwd, run.id), completed, scorers));
+    if (resent > 0) log(`sent ${resent} scores again that were kept before their upload was cut off`);
+  }
+  const controller2 = new AbortController();
+  const stopAll = () => controller2.abort();
+  deps.signal?.addEventListener("abort", stopAll, { once: true });
+  let fatal;
+  const journal = journalPath(deps.cwd, run.id);
+  const batcher = createBatcher(
+    api,
+    run.id,
+    deps.batch ?? DEFAULT_BATCH,
+    (e) => {
+      fatal ??= e;
+      controller2.abort();
+    },
+    { path: journal, warn: log }
+  );
+  deps.onStart?.();
+  async function* jobs() {
+    for (let cursor = null, first = true; first || cursor; first = false) {
+      const page = await api.listCases(dataset.id, dataset.version, cursor);
+      cursor = page.nextCursor;
+      const pairs = page.cases.filter((c) => !input2.only || input2.only.has(c.key)).flatMap(
+        (c) => Array.from({ length: run.trials }, (_, i) => ({
+          caseKey: c.key,
+          trial: i + 1,
+          input: c.input,
+          expected: c.expected ?? null,
+          metadata: c.metadata ?? {}
+        })).filter((p) => !completed.has(pairKey(p.caseKey, p.trial)))
+      );
+      for (let i = 0; i < pairs.length; i += RESERVE_LIMIT) {
+        const chunk = pairs.slice(i, i + RESERVE_LIMIT);
+        const ids = await reserveOutputs(api, run.id, chunk);
+        for (const [j, p] of chunk.entries()) yield { ...p, outputId: ids[j] };
+      }
+    }
+  }
+  const tally = createTally(log, total - before, before, batcher);
+  const { counts } = tally;
+  const execute = async (job) => {
+    const done = await deps.execute(job, { run, scorers, signal: controller2.signal });
+    if (done) tally.add(job, done);
+  };
+  const iterator = jobs();
+  const worker = async () => {
+    while (!controller2.signal.aborted && !fatal) {
+      let next;
+      try {
+        next = await iterator.next();
+      } catch (e) {
+        fatal ??= e;
+        return;
+      }
+      if (next.done) return;
+      await execute(next.value);
+    }
+  };
+  await Promise.all(Array.from({ length: input2.concurrency }, worker));
+  deps.signal?.removeEventListener("abort", stopAll);
+  const interrupted = deps.signal?.aborted === true;
+  const resume = deps.resumeHint(run.id);
+  try {
+    await batcher.drain();
+  } catch (e) {
+    fatal ??= e;
+  }
+  if (fatal) {
+    const e = new FormylError(
+      `${fatal.message}
+The run stays running with the outputs it has (${url}). To finish it: ${resume}`
     );
-  else if (answer.status === 409)
-    log(
-      `warning: ${unrecorded}: it holds ${typeof body.limit === "number" ? body.limit : "the most"} acceptances, the most a run may (409 ${code2 ?? "too_many_acceptances"})`
+    e.runUrl = url;
+    e.runId = run.id;
+    throw e;
+  }
+  const result = { url, workspace, dataset, scorers, counts, problems: tally.problems(), interrupted };
+  if (interrupted) {
+    log(`interrupted: the run stays running with the outputs it has. To finish it: ${resume}`);
+    return { ...result, run };
+  }
+  if (input2.keepOpen) return { ...result, run };
+  await deps.beforeFinish?.();
+  const finished = await withUrl(api.finishRun(run.id, "finished"));
+  await rm(journal, { force: true });
+  if (input2.resume) {
+    const named2 = scorers.filter((s) => s.kind === "upload" && isNamed2(s, input2.scorers));
+    for (const c of await withUrl(missingScores(api, run.id, named2)))
+      if (c.missing > 0) log(`${c.scorer.name}: ${c.missing} of the run's ${c.ok} ok outputs have no score`);
+  }
+  return { ...result, run: finished };
+}
+
+// ../../packages/eval-core/src/policy.ts
+import { execFile as execFile2 } from "node:child_process";
+import { lstat, open as open2, realpath } from "node:fs/promises";
+import { isAbsolute, join as join2, relative, resolve, sep } from "node:path";
+var NOT_A_REPOSITORY = /^fatal: not a git repository \(or any (?:of the parent directories|parent up to mount point)/;
+function gitRoot(cwd, env) {
+  return new Promise((done, failed) => {
+    execFile2(
+      "git",
+      ["rev-parse", "--show-toplevel"],
+      { cwd, env: { ...env, LC_ALL: "C" }, timeout: 5e3 },
+      (error, stdout, stderr) => {
+        const out = stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
+        if (!error && out !== "") return done(out);
+        if (error?.code === 128 && NOT_A_REPOSITORY.test(stderr)) return done(null);
+        const why = stderr.split("\n")[0] || (error?.killed ? "timed out" : String(error?.code ?? "no answer"));
+        failed(new PolicyError(POLICY_FILE, null, `can't find the repository's root (git: ${why})`));
+      }
     );
+  });
+}
+async function policyBytes(cwd, env) {
+  const start = resolve(cwd);
+  const top = await gitRoot(start, env) ?? start;
+  const root = await realpath(top).catch(() => top);
+  const file = join2(root, POLICY_FILE);
+  const refuse = (problem) => {
+    throw new PolicyError(POLICY_FILE, null, problem);
+  };
+  const code2 = (e) => e.code ?? e.message;
+  try {
+    await lstat(file);
+  } catch (e) {
+    if (code2(e) === "ENOENT" || code2(e) === "ENOTDIR") return null;
+    refuse(`can't be read (${code2(e)})`);
+  }
+  const real = await realpath(file).catch((e) => refuse(`can't be read (${code2(e)})`));
+  const inside = relative(root, real);
+  if (inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside))
+    refuse("links outside the repository; the policy file must be in it");
+  const handle = await open2(real, "r").catch((e) => refuse(`can't be read (${code2(e)})`));
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) refuse("isn't a regular file");
+    if (info.size > MAX_BYTES) refuse(TOO_LARGE);
+    const buffer = Buffer.alloc(MAX_BYTES + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length > MAX_BYTES) refuse(TOO_LARGE);
+    return { path: POLICY_FILE, bytes: new Uint8Array(buffer.subarray(0, length)) };
+  } finally {
+    await handle.close();
+  }
+}
+function policyText(bytes) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new PolicyError(POLICY_FILE, null, "isn't UTF-8 text");
+  }
+}
+async function readPolicyFile(cwd, env) {
+  let file;
+  try {
+    file = await policyBytes(cwd, env);
+  } catch (e) {
+    if (e instanceof PolicyError) return { policy: e, file: null };
+    throw e;
+  }
+  if (file === null) return { policy: null, file: null };
+  try {
+    return { policy: parsePolicy(policyText(file.bytes), file.path), file };
+  } catch (e) {
+    if (e instanceof PolicyError) return { policy: e, file };
+    throw e;
+  }
+}
+
+// ../../packages/eval-core/src/compare.ts
+async function findBranchBaseline(api, q) {
+  const { runs } = await api.listRuns({
+    project: q.project,
+    dataset: q.datasetId,
+    version: q.version,
+    branch: q.branch,
+    status: "finished"
+  });
+  return runs.find((r) => r.id !== q.exclude) ?? null;
+}
+var SCORES_POLL_MS = 5e3;
+var SCORED_BY_FORMYL = /* @__PURE__ */ new Set(["check", "judge"]);
+function scoringShortfall(scorer, ok, scores) {
+  if (scorer.kind === "judge") {
+    const trials = scorer.judgeTrials ?? 1;
+    const scored2 = /* @__PURE__ */ new Set();
+    for (const s of scores) {
+      const t = s.judgeTrial ?? 0;
+      if (Number.isInteger(t) && t >= 0 && t < trials) scored2.add(`${s.outputId}\0${t}`);
+    }
+    return scored2.size >= ok * trials ? null : `${scorer.name} ${scored2.size} of ${ok * trials} judge trials`;
+  }
+  const scored = new Set(scores.map((s) => s.outputId)).size;
+  return scored >= ok ? null : `${scorer.name} ${scored} of ${ok}`;
+}
+var scoresWaitingMessage = (short) => `waiting for formyl to score the run (${short.join(", ")})`;
+var scoresTimeoutMessage = (timeoutMs, short, option = "--scores-timeout", subject = "this run") => `formyl's scores of ${subject} are not all in after ${timeoutMs / 1e3} s (${short.join(", ")}): not comparing without them. Compare later with formyl comparisons get, or raise ${option}.`;
+async function waitForScores(api, q, log) {
+  const waited = q.scorers.filter((s) => SCORED_BY_FORMYL.has(s.kind));
+  if (waited.length === 0) return;
+  const stopped = () => {
+    if (q.signal?.aborted) throw new Interrupted("waiting for formyl's scores: interrupted");
+  };
+  const run = await api.getRun(q.runId);
+  const ok = run.outputs.completed - run.outputs.errors;
+  const deadline = Date.now() + q.timeoutMs;
+  for (let logged = false; ; ) {
+    stopped();
+    const short = [];
+    for (const s of waited) {
+      const scores = [];
+      for await (const score2 of paged(
+        (c) => api.listScores(q.runId, s.id, c),
+        (a) => a.scores
+      ))
+        scores.push(score2);
+      const shortfall = scoringShortfall(s, ok, scores);
+      if (shortfall) short.push(shortfall);
+    }
+    if (short.length === 0) return;
+    if (Date.now() >= deadline) throw new ScoresLate(scoresTimeoutMessage(q.timeoutMs, short, q.timeoutName, q.subject));
+    if (!logged) log(scoresWaitingMessage(short));
+    logged = true;
+    await api.pause(SCORES_POLL_MS, q.signal);
+  }
+}
+var NO_METRICS = "without the outputs' metrics (agent_error_rate stays)";
+var onlyScorers = (names, limited = []) => names.some((n) => limited.includes(n)) ? `only the scorers named with --scorer or limited in ${POLICY_FILE} (${names.join(", ")})` : `only the scorers named with --scorer (${names.join(", ")})`;
+async function fetchComparison(api, q, log) {
+  const only = (names) => onlyScorers(names, q.limited ?? []);
+  const shares = q.shares ?? [];
+  const sideOf = (side) => shares.filter((x) => x.side === side).map((x) => `${x.metric}:${String(x.threshold)}`);
+  const [over, under] = [sideOf("over"), sideOf("under")];
+  const keepMetrics = [.../* @__PURE__ */ new Set([...q.keepMetrics ?? [], ...shares.map((x) => x.metric)])];
+  const query = {
+    baseline: q.baseline,
+    candidate: typeof q.candidate === "string" ? [q.candidate] : [...q.candidate],
+    ...q.level !== void 0 && q.level !== 0.95 ? { level: String(q.level) } : {},
+    ...over.length > 0 ? { over } : {},
+    ...under.length > 0 ? { under } : {}
+  };
+  let narrowed = [];
+  let unknownDropped = false;
+  for (; ; ) {
+    const r = await api.send(
+      "comparing with the baseline",
+      () => api.client.GET("/v1/comparisons", { params: { query }, parseAs: "text" }),
+      { retry: true, pass: [422], ...q.signal ? { signal: q.signal } : {} }
+    ).catch((e) => {
+      if (e instanceof ApiError) throw new ComparisonRefused(e.message, e.status, e.body, e.retryAfterMs);
+      throw e;
+    });
+    if (r.status === 200) {
+      const text = r.body;
+      return {
+        comparison: JSON.parse(text),
+        read: { text, signature: r.response.headers.get("formyl-signature"), request: api.sentQuery(r.response) },
+        narrowed,
+        narrowedTo: {
+          ...query.scorer ? { scorers: query.scorer } : {},
+          ...query.metrics === "none" ? { metricsNone: true } : {}
+        }
+      };
+    }
+    const body = r.body ?? {};
+    const can = body.narrowWith ?? [];
+    const tooBig = body.error === "comparison_too_large" || body.error === "too_many_metrics";
+    const unknown = (Array.isArray(body.scorers) ? body.scorers : []).map(String);
+    if (body.error === "unknown_scorer" && query.scorer && unknown.length > 0 && !unknownDropped) {
+      unknownDropped = true;
+      const asked = query.scorer;
+      const kept = asked.filter((n) => !unknown.includes(n));
+      narrowed = narrowed.filter((x) => x !== only(asked));
+      if (kept.length > 0) {
+        query.scorer = kept;
+        narrowed.unshift(only(kept));
+      } else delete query.scorer;
+      if (narrowed.length > 0) {
+        log(`neither run has ${unknown.join(", ")}; asking again ${narrowed.join(", ")}`);
+        continue;
+      }
+    }
+    if (tooBig && narrowed.length === 0) {
+      const plan = planNarrowing({ named: q.named, keepMetrics, can });
+      if (plan.scorers) {
+        query.scorer = plan.scorers;
+        narrowed.push(only(plan.scorers));
+      }
+      if (plan.metricsNone) {
+        query.metrics = "none";
+        narrowed.push(NO_METRICS);
+      }
+      if (narrowed.length > 0) {
+        log(`the comparison is over api's limit (${body.error}); asking again ${narrowed.join(", ")}`);
+        continue;
+      }
+      if (plan.refusal)
+        throw new ComparisonRefused(`comparing with the baseline: ${terminalText(plan.refusal)}`, 422, body);
+    }
+    const what = narrowed.length > 0 ? "comparing with the baseline, narrowed" : "comparing with the baseline";
+    throw new ComparisonRefused(describeNotComparable(what, r.body) ?? describeRefusal(what, 422, r.body), 422, r.body);
+  }
+}
+var ESTIMATE_TIMEOUT_MS = 1e4;
+var ESTIMATE_BUDGET_MS = 3e4;
+async function askEstimate(api, query, timeoutMs, signal) {
+  const what = "estimating the cases a limit needs";
+  const timeout = new AbortController();
+  let timer;
+  let unlisten = () => {
+  };
+  const late = new Promise((resolve3, reject) => {
+    timer = setTimeout(() => {
+      timeout.abort();
+      resolve3(null);
+    }, timeoutMs);
+    if (!signal) return;
+    const stopped = () => reject(new Interrupted(`${what}: interrupted`));
+    if (signal.aborted) return stopped();
+    signal.addEventListener("abort", stopped, { once: true });
+    unlisten = () => signal.removeEventListener("abort", stopped);
+  });
+  const stop = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+  const asked = api.send(what, (s) => api.client.GET("/v1/comparisons/estimate", { params: { query }, ...s ? { signal: s } : {} }), {
+    retry: false,
+    signal: stop
+  }).then((r) => usableEstimate(r.body) ? r.body : null);
+  try {
+    return await Promise.race([asked, late]);
+  } catch (e) {
+    if (signal?.aborted) throw e instanceof Interrupted ? e : new Interrupted(`${what}: interrupted`);
+    return null;
+  } finally {
+    clearTimeout(timer);
+    unlisten();
+    asked.catch(() => {
+    });
+  }
+}
+async function fetchLimitEstimates(api, q) {
+  const timeoutMs = q.timeoutMs ?? ESTIMATE_TIMEOUT_MS;
+  const deadline = performance.now() + (q.budgetMs ?? ESTIMATE_BUDGET_MS);
+  const allowed = () => {
+    const left = deadline - performance.now();
+    return left > 0 ? Math.min(timeoutMs, left) : null;
+  };
+  const estimates = {};
+  for (const l of q.limits.filter(asksEstimate)) {
+    const first = allowed();
+    if (first === null) break;
+    const target = "scorer" in l.target ? {
+      scorer: q.comparison.scorers.find((s) => s.presentIn === "both" && s.scorer.name === nameOfTarget(l))?.scorer.id ?? nameOfTarget(l)
+    } : l.share ? { metric: l.target.metric, [l.share.side]: String(l.share.threshold) } : { metric: l.target.metric };
+    const query = {
+      baseline: q.baseline,
+      candidate: q.candidate,
+      ...target,
+      limit: l.limit,
+      ...l.gain === null ? {} : { gain: l.gain },
+      effect: 0,
+      power: 0.8
+    };
+    const fits = (e) => e && estimateFits(l, e) ? e : null;
+    const alone = fits(await askEstimate(api, { ...query, arms: "candidate" }, first, q.signal));
+    let estimate = alone;
+    if (alone && needsBothRuns(alone)) {
+      const second = allowed();
+      estimate = second === null ? null : fits(await askEstimate(api, { ...query, arms: "both" }, second, q.signal));
+    }
+    if (estimate) estimates[limitKey(l.target)] = estimate;
+  }
+  return estimates;
+}
+var nameOfTarget = (l) => "scorer" in l.target ? l.target.scorer : l.target.metric;
+function readRun(r) {
+  const x = r;
+  const d = x?.dataset;
+  if (typeof x?.id !== "string" || typeof x.name !== "string" || !d) return null;
+  if (typeof d.id !== "string" || typeof d.name !== "string" || typeof d.version !== "number") return null;
+  return { id: x.id, name: x.name, dataset: { id: d.id, name: d.name, version: d.version } };
+}
+async function findNearby(api, q) {
+  const nearby = { otherVersion: null, newest: null, running: null };
+  const apart = async (part) => {
+    try {
+      await part();
+    } catch (e) {
+      if (!(e instanceof FormylError) || e instanceof Interrupted || e instanceof UsageError) throw e;
+    }
+  };
+  const isCount = (n) => typeof n === "number" && Number.isInteger(n);
+  await apart(async () => {
+    const onBranch = await api.listRuns({
+      project: q.project,
+      dataset: q.dataset.id,
+      branch: q.branch,
+      status: "finished",
+      limit: 2
+    });
+    const other = onBranch.runs.map(readRun).find(
+      (r) => r !== null && r.id !== q.exclude && r.dataset.id === q.dataset.id && r.dataset.version !== q.dataset.version
+    );
+    if (!other) return;
+    const { datasets } = await api.listDatasets(q.project);
+    const found = datasets.find((d) => d.id === q.dataset.id);
+    const theirs = found?.versions.find((v) => v.number === other.dataset.version);
+    const ours = found?.versions.find((v) => v.number === q.dataset.version);
+    if (found && theirs && ours && isCount(theirs.caseCount) && isCount(ours.caseCount)) {
+      nearby.otherVersion = {
+        runName: other.name,
+        name: other.dataset.name,
+        version: other.dataset.version,
+        caseCount: theirs.caseCount
+      };
+      nearby.running = { id: found.id, name: found.name, version: ours.number, caseCount: ours.caseCount };
+    }
+  });
+  await apart(async () => {
+    const ofThis = await api.listRuns({
+      project: q.project,
+      dataset: q.dataset.id,
+      version: q.dataset.version,
+      status: "finished",
+      limit: 2
+    });
+    const newest = ofThis.runs.map(readRun).find(
+      (r) => r !== null && r.id !== q.exclude && r.dataset.id === q.dataset.id && r.dataset.version === q.dataset.version
+    );
+    if (newest) nearby.newest = { id: newest.id, name: newest.name };
+  });
+  return nearby;
+}
+function otherVersionSentence(o, running) {
+  const t = terminalText;
+  const counts = o.caseCount === running.caseCount ? `with ${casesOf(o.caseCount)} too` : `with ${casesOf(o.caseCount)}, not ${running.caseCount === 1 ? casesOf(1) : running.caseCount}`;
+  return `Its newest finished run there, ${t(o.runName)}, is of ${t(o.name)}@${o.version} ${counts}, and runs of different versions can't be compared.`;
+}
+function actionNoBaselineAdvice(running, branch) {
+  const t = terminalText;
+  return `Run the eval on pushes to ${t(branch)} to make a baseline of ${t(running.name)}@${running.version}, or use baseline: rerun.`;
+}
+function judgedScorers(named2, limited, scorers) {
+  const sameScorer = (a, b) => a === b || scorers.some((s) => isNamed2(s, [a]) && isNamed2(s, [b]));
+  const judged2 = [...named2];
+  for (const name of limited) if (!judged2.some((n) => sameScorer(n, name))) judged2.push(name);
+  return { judged: judged2, namedWithoutLimit: named2.filter((n) => !limited.some((l) => sameScorer(n, l))) };
+}
+function narrowingOf(request, limited) {
+  const scorers = request.scorer ?? [];
+  const metricsNone = (request.metrics ?? []).includes("none");
+  return {
+    narrowed: [...scorers.length > 0 ? [onlyScorers(scorers, limited)] : [], ...metricsNone ? [NO_METRICS] : []],
+    narrowedTo: { ...scorers.length > 0 ? { scorers } : {}, ...metricsNone ? { metricsNone: true } : {} }
+  };
+}
+var todayUtc = (now = Date.now()) => new Date(now).toISOString().slice(0, 10);
+async function compareWithBaseline(api, q, log) {
+  let info;
+  if (q.baseline.kind === "run") {
+    if (q.baseline.id === q.runId) throw new UsageError("--baseline names this run itself");
+    info = { id: q.baseline.id };
+  } else if (q.baseline.pinned) {
+    info = q.baseline.pinned;
+  } else {
+    const { branch, from } = await defaultBranch(q.cwd, q.env, q.baselineBranch);
+    const found = await findBranchBaseline(api, {
+      project: q.project,
+      datasetId: q.dataset.id,
+      version: q.dataset.version,
+      branch,
+      exclude: q.runId
+    });
+    if (!found)
+      return {
+        found: false,
+        none: `no baseline: ${q.dataset.name}@${q.dataset.version} has no finished run on ${branch} (the default branch, from ${from})`,
+        nearby: await findNearby(api, { project: q.project, dataset: q.dataset, branch, exclude: q.runId })
+      };
+    info = { id: found.id, branch, from };
+  }
+  const signal = q.signal;
+  await waitForScores(
+    api,
+    {
+      runId: q.runId,
+      scorers: q.scorers,
+      timeoutMs: q.scoresTimeoutMs,
+      ...q.scoresTimeoutName ? { timeoutName: q.scoresTimeoutName } : {},
+      ...signal ? { signal } : {}
+    },
+    log
+  );
+  if (q.waitAlso)
+    await waitForScores(
+      api,
+      {
+        runId: q.waitAlso.runId,
+        scorers: q.waitAlso.scorers,
+        timeoutMs: q.scoresTimeoutMs,
+        subject: `the baseline run ${q.waitAlso.runId}`,
+        ...q.scoresTimeoutName ? { timeoutName: q.scoresTimeoutName } : {},
+        ...signal ? { signal } : {}
+      },
+      log
+    );
+  const policy = q.policy ?? null;
+  const limited = limitedNames(policy instanceof PolicyError ? null : policy);
+  const { judged: judged2, namedWithoutLimit } = judgedScorers(q.named, limited.scorers, q.scorers);
+  const onRun2 = q.scorers.filter((s) => isNamed2(s, judged2));
+  const missing = await missingScores(api, q.runId, onRun2);
+  const fetched = await fetchComparison(
+    api,
+    {
+      baseline: info.id,
+      candidate: q.runId,
+      named: judged2,
+      keepMetrics: limited.metrics.filter((m) => m !== "agent_error_rate"),
+      limited: limited.scorers,
+      shares: limited.shares,
+      ...q.level !== void 0 ? { level: q.level } : {},
+      ...signal ? { signal } : {}
+    },
+    log
+  );
+  const candidate = fetched.comparison.candidates[0];
+  if (!candidate) throw new ComparisonFailed("comparing with the baseline: the answer has no candidate");
+  const decision = decide(candidate, {
+    named: q.named,
+    policy,
+    missing,
+    today: q.today ?? todayUtc(),
+    ...q.unsent ? { unsent: q.unsent } : {},
+    ...q.allowUncompared ? { allowUncompared: true } : {},
+    ...q.allowUncomparedName ? { allowUncomparedName: q.allowUncomparedName } : {},
+    project: q.project,
+    trials: trialsOf(fetched.comparison),
+    ...q.sequential ? { sequential: q.sequential } : {}
+  });
+  const asked = q.sequential && !q.sequential.last ? [] : decision.limits.filter(asksEstimate);
+  if (asked.length > 0) log(`estimating how many cases would prove each ${limitWord(asked, true)}`);
+  const estimates = q.sequential && !q.sequential.last ? {} : await fetchLimitEstimates(api, {
+    baseline: info.id,
+    candidate: q.runId,
+    comparison: candidate,
+    limits: decision.limits,
+    ...signal ? { signal } : {}
+  });
+  return {
+    found: true,
+    baseline: info,
+    comparison: fetched.comparison,
+    narrowed: fetched.narrowed,
+    url: comparisonUrl(q.consoleUrl, q.project, info.id, [q.runId], fetched.narrowedTo, q.workspace),
+    missing,
+    gate: decision.gate,
+    decision,
+    judged: judged2,
+    limited: limited.scorers,
+    namedWithoutLimit,
+    estimates,
+    read: fetched.read
+  };
 }
 
 // ../../packages/eval-core/src/outcome.ts
@@ -4288,21 +4396,22 @@ async function runPairedEvaluation(input2, deps) {
   }
   const finishWith = deps.pairResumeHint?.(runs.candidate.id) ?? "resume the pair with either run's ID and both versions' commands, the baseline's and the candidate's";
   const both = `baseline ${runs.baseline.id} (${urls.baseline}) and candidate ${runs.candidate.id} (${urls.candidate}). ` + (deps.pairStopNote ?? `To finish the pair: ${finishWith}`);
-  const withUrl = async (url, p) => {
+  const withUrl = async (role, p) => {
     try {
       return await p;
     } catch (e) {
-      if (e instanceof FormylError) e.runUrl ??= url;
+      if (e instanceof FormylError) {
+        if (e.runId === void 0) e.runRole = role;
+        e.runUrl ??= urls[role];
+        e.runId ??= runs[role].id;
+      }
       throw e;
     }
   };
   if (resuming)
     for (const role of ROLES) {
       const journal = journalPath(deps.cwd, runs[role].id);
-      const resent = await withUrl(
-        urls[role],
-        resendJournal(api, runs[role].id, journal, completed[role], scorers[role])
-      );
+      const resent = await withUrl(role, resendJournal(api, runs[role].id, journal, completed[role], scorers[role]));
       if (resent > 0) log(`${role}: sent ${resent} scores again that were kept before their upload was cut off`);
     }
   const controller2 = new AbortController();
@@ -4431,6 +4540,8 @@ async function runPairedEvaluation(input2, deps) {
     const e = new FormylError(`${fatal.message}
 Both runs stay running with the outputs they have: ${both}`);
     e.runUrl = urls.candidate;
+    e.runId = runs.candidate.id;
+    e.runRole = "candidate";
     throw e;
   }
   const resultOf = (role, run) => ({
@@ -4459,14 +4570,14 @@ Both runs stay running with the outputs they have: ${both}`);
     };
   await deps.beforeFinish?.();
   const finished = {
-    baseline: await withUrl(urls.baseline, api.finishRun(runs.baseline.id, "finished")),
-    candidate: await withUrl(urls.candidate, api.finishRun(runs.candidate.id, "finished"))
+    baseline: await withUrl("baseline", api.finishRun(runs.baseline.id, "finished")),
+    candidate: await withUrl("candidate", api.finishRun(runs.candidate.id, "finished"))
   };
   for (const role of ROLES) await rm2(journals[role], { force: true });
   if (resuming)
     for (const role of ROLES) {
-      const named2 = scorers[role].filter((s) => s.kind === "upload" && isNamed(s, input2.scorers));
-      for (const c of await withUrl(urls[role], missingScores(api, runs[role].id, named2)))
+      const named2 = scorers[role].filter((s) => s.kind === "upload" && isNamed2(s, input2.scorers));
+      for (const c of await withUrl(role, missingScores(api, runs[role].id, named2)))
         if (c.missing > 0) log(`${role}: ${c.scorer.name}: ${c.missing} of the run's ${c.ok} ok outputs have no score`);
     }
   return {
@@ -4474,6 +4585,392 @@ Both runs stay running with the outputs they have: ${both}`);
     candidate: resultOf("candidate", finished.candidate),
     pair: runPair.id
   };
+}
+
+// ../../packages/eval-core/src/record.ts
+import { createHash as createHash4 } from "node:crypto";
+
+// ../../packages/eval-core/src/rules.ts
+var RULES_HASH = true ? "6978e2f3e3e1145dd42b0d1fd21eb6694564cdb0358999323d3def38e33466e7" : null;
+
+// ../../packages/eval-core/src/record.ts
+var RECORD_FORMAT = 1;
+var RECORD_REQUEST_BYTES = 4 * 1024 * 1024;
+function errorStepOf(e) {
+  if (e instanceof ScoresLate) return "scores";
+  if (e instanceof ComparisonRefused || e instanceof ComparisonFailed) return "comparison";
+  return "api";
+}
+var RecordUnstorable = class extends Error {
+  name = "RecordUnstorable";
+  reason;
+  constructor(reason) {
+    super(`the decision record can't be stored: ${reason}`);
+    this.reason = reason;
+  }
+};
+var sha256 = (text) => createHash4("sha256").update(text, "utf8").digest("hex");
+var utf8Bytes = (text) => Buffer.byteLength(text, "utf8");
+var HEX64 = /^[0-9a-f]{64}$/;
+var TEXT_LIMIT = 1e3;
+function cut(text) {
+  if (text.length <= TEXT_LIMIT) return text;
+  let end = TEXT_LIMIT - 1;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 55296 && last <= 56319) end--;
+  return `${text.slice(0, end)}\u2026`;
+}
+var targetJson = (t) => "scorer" in t ? { scorer: t.scorer } : {
+  metric: t.metric,
+  ...t.over === void 0 ? {} : { over: t.over },
+  ...t.under === void 0 ? {} : { under: t.under }
+};
+function policyJson(p) {
+  const exception = (e) => ({
+    ...targetJson(e),
+    allow: e.allow,
+    reason: e.reason,
+    expires: e.expires,
+    line: e.line
+  });
+  return {
+    version: p.version,
+    mode: p.mode,
+    limits: p.limits.map((l) => ({
+      ...targetJson(l),
+      ..."maxLoss" in l ? { maxLoss: l.maxLoss, ...l.maxGain === void 0 ? {} : { maxGain: l.maxGain } } : { maxIncrease: l.maxIncrease, ...l.maxDecrease === void 0 ? {} : { maxDecrease: l.maxDecrease } },
+      line: l.line
+    })),
+    exceptions: p.exceptions.map(exception),
+    path: p.path
+  };
+}
+var policyErrorJson = (e) => ({ message: e.message, path: e.path, line: e.line });
+function policyFileOf(q) {
+  const error = q.error === void 0 ? null : cut(q.error);
+  const of = { role: q.role, path: q.path, commit: q.commit };
+  if (q.bytes === null) return { ...of, sha256: null, text: null, error };
+  const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(q.bytes);
+  const keep = q.keepText && utf8Bytes(text) <= MAX_BYTES && !text.includes("\0");
+  return { ...of, sha256: sha256(policyHashText(text)), text: keep ? text : null, error };
+}
+function policySha256(policy) {
+  if (policy === null) return null;
+  return sha256(JSON.stringify(policy instanceof PolicyError ? { error: policyErrorJson(policy) } : policyJson(policy)));
+}
+var failuresOf = (r) => r === null ? [] : [...r.failures ?? [], ...(r.excepted ?? []).map((x) => x.failure)];
+var byJson = (by) => by === null ? null : by.kind === "label" ? { kind: "label", login: by.login } : { kind: "exception", path: by.path, line: by.line };
+function recordKey(candidateRunId, body) {
+  const keyed = [
+    candidateRunId,
+    body.baselineRunId,
+    body.pullRequest?.headSha ?? null,
+    body.policy.sha256,
+    body.colour,
+    body.why,
+    byJson(body.by),
+    failuresOf(body.result).map((f) => ({
+      target: f.target === null ? null : targetJson(f.target),
+      kind: f.kind
+    }))
+  ];
+  return sha256(JSON.stringify(keyed));
+}
+function byOf(d) {
+  if (d.colour !== "gray") return null;
+  if (d.why === "accepted") return { kind: "label", login: d.acceptedBy ?? "" };
+  if (d.why === "exception")
+    return { kind: "exception", path: d.policyPath ?? POLICY_FILE, line: d.excepted[0]?.exception.line ?? null };
+  return null;
+}
+function comparisonOf(read, candidate, baseline) {
+  const is = (id, run) => typeof id === "string" && run !== null && id.toLowerCase() === run.toLowerCase();
+  const runs = `baseline ${baseline ?? "none"}, candidate ${candidate}`;
+  if (baseline === null) throw new Error(`a decision record with no baseline can't hold a comparison (${runs})`);
+  const request = "fromRecord" in read ? read.fromRecord.request : read.request;
+  const named2 = request.baseline ?? [];
+  const candidates = request.candidate ?? [];
+  if (named2.length !== 1 || !is(named2[0], baseline) || candidates.length === 0 || !candidates.every((id) => is(id, candidate)))
+    throw new Error(`the comparison's request doesn't name the record's runs (${runs})`);
+  const copied = Object.fromEntries(Object.entries(request).map(([k, v]) => [k, [...v]]));
+  const signatureOf = (x) => x !== null && x.length <= TEXT_LIMIT ? x : null;
+  if ("fromRecord" in read) {
+    if (!HEX64.test(read.fromRecord.sha256)) throw new Error("a from_record comparison's sha256 isn't SHA-256 hex");
+    const signature = signatureOf(read.fromRecord.signature);
+    return { text: null, sha256: read.fromRecord.sha256, request: copied, signature, leftOut: "from_record" };
+  }
+  let body;
+  try {
+    body = JSON.parse(read.text);
+  } catch {
+    throw new Error("the comparison's text isn't JSON");
+  }
+  const ids = Array.isArray(body?.candidates) ? body.candidates.map((x) => x?.run?.id) : [];
+  if (!is(body?.baseline?.id, baseline) || ids.length === 0 || !ids.every((id) => is(id, candidate)))
+    throw new Error(`the comparison isn't of the record's runs (${runs})`);
+  return {
+    text: read.text,
+    sha256: sha256(read.text),
+    request: copied,
+    signature: signatureOf(read.signature),
+    leftOut: null
+  };
+}
+function inputsJson(i) {
+  if (i.kind === "no_baseline")
+    return {
+      kind: i.kind,
+      none: i.none,
+      requireBaseline: i.requireBaseline,
+      unsent: i.unsent,
+      acceptedBy: i.acceptedBy,
+      today: i.today,
+      policyChanged: i.policyChanged
+    };
+  const s = i.sequential;
+  return {
+    kind: i.kind,
+    named: [...i.named],
+    allowUncompared: i.allowUncompared,
+    allowUncomparedName: i.allowUncomparedName,
+    missing: JSON.parse(JSON.stringify(i.missing)),
+    unsent: i.unsent,
+    acceptedBy: i.acceptedBy,
+    today: i.today,
+    policyChanged: i.policyChanged,
+    project: i.project,
+    trials: i.trials === null ? null : { baseline: i.trials.baseline, candidate: i.trials.candidate },
+    sequential: s === null ? null : {
+      at: {
+        look: s.at.look,
+        n: s.at.n,
+        budget: s.at.budget,
+        level: s.at.level,
+        last: s.at.last,
+        ranOut: s.at.ranOut
+      },
+      namedWithoutLimit: [...s.namedWithoutLimit],
+      pairwiseNamed: [...s.pairwiseNamed]
+    }
+  };
+}
+function buildRecord(q) {
+  const d = q.decision;
+  if (d === null && q.error === void 0) throw new Error("a decision record needs a decision or an error");
+  if (d !== null && q.error !== void 0) throw new Error("a decision record holds a decision or an error, not both");
+  if (d !== null && q.inputs === null) throw new Error("a decision record's decision needs the inputs it was made on");
+  if (d !== null && q.inputs?.kind === "compared" && q.read === null)
+    throw new Error("a compared decision record needs the comparison it was decided on");
+  if (d !== null && q.inputs?.kind === "no_baseline" && (q.baselineRunId !== null || q.read !== null))
+    throw new Error("a decision record with no baseline names no baseline run and holds no comparison");
+  if (q.policy.files.length > 2) throw new Error("a decision record holds at most 2 policy files");
+  const decided = q.policy.decided;
+  const step = q.error?.step ?? "api";
+  const body = {
+    v: RECORD_FORMAT,
+    colour: d?.colour ?? "error",
+    why: d?.why ?? step,
+    by: d === null ? null : byOf(d),
+    result: d === null ? null : JSON.parse(JSON.stringify(d)),
+    error: d === null ? { step, message: cut(q.error?.message ?? "") } : null,
+    comparison: q.read === null ? null : comparisonOf(q.read, q.candidateRunId, q.baselineRunId),
+    policy: {
+      sha256: policySha256(decided),
+      parsed: decided === null || decided instanceof PolicyError ? null : policyJson(decided),
+      error: decided instanceof PolicyError ? policyErrorJson(decided) : null,
+      files: q.policy.files.map((f) => ({
+        role: f.role,
+        path: f.path,
+        commit: f.commit,
+        sha256: f.sha256,
+        text: f.text,
+        error: f.error
+      }))
+    },
+    inputs: d === null || q.inputs === null ? null : inputsJson(q.inputs),
+    pullRequest: q.pullRequest ? {
+      repository: q.pullRequest.repository,
+      number: q.pullRequest.number,
+      headSha: q.pullRequest.headSha,
+      baseSha: q.pullRequest.baseSha
+    } : null,
+    baselineRunId: q.baselineRunId,
+    client: {
+      name: q.client.name,
+      version: q.client.version,
+      rulesHash: q.rulesHash === void 0 ? RULES_HASH : q.rulesHash
+    }
+  };
+  const problem = unstorableOf(body);
+  if (problem !== null) throw new RecordUnstorable(problem);
+  return { body, idempotencyKey: recordKey(q.candidateRunId, body) };
+}
+var PLACES = {
+  by: "who let it pass",
+  result: "the result",
+  error: "the error",
+  comparison: "the comparison",
+  policy: "a policy value",
+  inputs: "an input",
+  pullRequest: "the pull request",
+  baselineRunId: "the baseline",
+  client: "the client"
+};
+var LETS_PASS = ["accepted", "exception", "no_baseline", "warn_mode"];
+function unstorableOf(body) {
+  for (const f of body.policy.files) {
+    if (f.path.length < 1 || f.path.length > TEXT_LIMIT) return "a policy file's path is empty or over 1,000 characters";
+    if (f.commit !== null && f.commit.length > 100) return "a policy file's commit is over 100 characters";
+    if (f.error !== null && f.error.length > TEXT_LIMIT) return "a policy file's error is over 1,000 characters";
+    if (f.text !== null && utf8Bytes(f.text) > MAX_BYTES) return "a policy file's text is over 65,536 bytes";
+    if (f.text?.includes("\0")) return "a policy file's text holds a NUL character";
+    if (f.sha256 !== null && !HEX64.test(f.sha256)) return "a policy file's sha256 isn't SHA-256 hex";
+    if (f.text !== null && f.sha256 !== sha256(policyHashText(f.text)))
+      return "a policy file's sha256 isn't that of its text";
+  }
+  if (body.colour === "gray" && LETS_PASS.includes(body.why))
+    for (const f of failuresOf(body.result)) {
+      const t = f.target;
+      if (t !== null && ("scorer" in t ? t.scorer : t.metric).length > TEXT_LIMIT)
+        return "a failure let pass names a target over 1,000 characters";
+    }
+  const bad = (v) => {
+    if (typeof v === "string") return v.includes("\0") ? "nul" : v.isWellFormed() ? null : "utf16";
+    if (Array.isArray(v)) {
+      for (const x of v) {
+        const b = bad(x);
+        if (b) return b;
+      }
+    } else if (v !== null && typeof v === "object")
+      for (const [k, x] of Object.entries(v)) {
+        const b = bad(k) ?? bad(x);
+        if (b) return b;
+      }
+    return null;
+  };
+  const c = body.comparison;
+  const whole2 = {
+    ...body,
+    comparison: c === null || c.text === null ? c : { ...c, text: JSON.parse(c.text) }
+  };
+  const first = ["policy", "inputs", "error", "comparison"];
+  const parts = [...first, ...Object.keys(whole2).filter((k) => !first.includes(k))].map((k) => [
+    k,
+    whole2[k]
+  ]);
+  for (const [key, value] of parts) {
+    const b = bad(value);
+    if (b)
+      return `${PLACES[key] ?? "the record"} holds ${b === "nul" ? "a NUL character" : "text that isn't well-formed UTF-16"}`;
+  }
+  return null;
+}
+function fitRecord(body, maxBytes = RECORD_REQUEST_BYTES) {
+  const c = body.comparison;
+  if (c === null || c.text === null || utf8Bytes(JSON.stringify(body)) <= maxBytes) return body;
+  return { ...body, comparison: { ...c, text: null, leftOut: "too_large" } };
+}
+var RECORD_TRY_MS = 1e4;
+var RECORD_BUDGET_MS = 2e4;
+var VERIFICATIONS = /* @__PURE__ */ new Set(["verified", "unsigned", "failed"]);
+var oneLine = (text) => text.replace(/\s*[\r\n]+\s*/g, " ").trim();
+async function writeRecord(api, runId, made, q = {}) {
+  const what = "recording the decision on the run";
+  try {
+    const answer = await api.createDecision(runId, made.body, made.idempotencyKey, {
+      tries: 2,
+      tryTimeoutMs: q.tryTimeoutMs ?? RECORD_TRY_MS,
+      budgetMs: q.budgetMs ?? RECORD_BUDGET_MS,
+      ...q.signal ? { signal: q.signal } : {}
+    });
+    if (answer.status === 404) {
+      const code2 = answer.body?.error;
+      if (code2 === "decisions_off" || code2 === "not_found") return { state: "off" };
+      return { state: "not_recorded", reason: oneLine(describeRefusal(what, 404, answer.body)) };
+    }
+    const b = answer.body ?? {};
+    const verification = b.verification?.state;
+    if (typeof b.id !== "string" || typeof verification !== "string" || !VERIFICATIONS.has(verification))
+      return { state: "not_recorded", reason: `${what}: api answered ${answer.status} without a record` };
+    return {
+      state: "recorded",
+      id: b.id,
+      verification,
+      comparisonSha256: b.comparison?.sha256 ?? null,
+      policySha256: b.policy?.sha256 ?? null
+    };
+  } catch (e) {
+    const message2 = e instanceof Error ? e.message : String(e);
+    return { state: "not_recorded", reason: oneLine(e instanceof FormylError ? message2 : `createDecision: ${message2}`) };
+  }
+}
+var NOT_RECORDED_CHARS = 300;
+function cutReason(text) {
+  if (text.length <= NOT_RECORDED_CHARS) return text;
+  let end = NOT_RECORDED_CHARS - 1;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 55296 && last <= 56319) end--;
+  return `${text.slice(0, end)}\u2026`;
+}
+var reasonLine = (reason) => reason.replace(/\s*[\r\n]+\s*/g, " ");
+function notRecordedReason(reason) {
+  return cutReason(reasonLine(reason).trim());
+}
+var needsAcceptance = (d, o) => d.colour === "gray" && LETS_PASS.includes(d.why) && o.state !== "recorded";
+function recordedPolicy(p) {
+  if (p.error) {
+    const e = p.error;
+    const error = new PolicyError(String(e.path ?? POLICY_FILE), typeof e.line === "number" ? e.line : null, "");
+    error.message = String(e.message ?? "");
+    return error;
+  }
+  return p.parsed ?? null;
+}
+function decideFromRecord(record, q = {}) {
+  const i = record.inputs;
+  if (i === null) throw new Error("this record holds no inputs to decide from");
+  const acceptedBy = q.acceptedBy === void 0 ? i.acceptedBy : q.acceptedBy;
+  const policy = recordedPolicy(record.policy);
+  if (i.kind === "no_baseline")
+    return decideNoBaseline({
+      none: i.none,
+      requireBaseline: i.requireBaseline,
+      policy,
+      unsent: i.unsent,
+      acceptedBy,
+      today: i.today,
+      policyChanged: i.policyChanged
+    });
+  const body = record.comparison?.body;
+  const candidate = body?.candidates?.[0];
+  if (!candidate) throw new Error("this record's comparison isn't kept, so it can't be decided again");
+  return decide(candidate, {
+    named: i.named,
+    policy,
+    missing: i.missing,
+    unsent: i.unsent,
+    allowUncompared: i.allowUncompared,
+    ...i.allowUncomparedName === null ? {} : { allowUncomparedName: i.allowUncomparedName },
+    acceptedBy,
+    today: i.today,
+    policyChanged: i.policyChanged,
+    ...i.project === null ? {} : { project: i.project },
+    ...i.trials === null ? {} : { trials: i.trials },
+    ...i.sequential === null ? {} : { sequential: i.sequential.at }
+  });
+}
+function unreplayable(record, q = {}) {
+  if (record.v > RECORD_FORMAT) return "format";
+  if (record.colour === "error" || record.error !== null) return "execution_error";
+  if (record.stripped) return "stripped";
+  const kind2 = record.inputs?.kind;
+  if (kind2 !== "compared" && kind2 !== "no_baseline" || record.result === null) return "format";
+  if (kind2 === "compared") {
+    const c = record.comparison;
+    if (q.summary ? c === null || c.leftOut === "too_large" : !c?.body)
+      return "left_out";
+  }
+  return null;
 }
 
 // ../../packages/eval-core/src/sequential.ts
@@ -5491,7 +5988,7 @@ function code(text) {
   const pad = safe.startsWith("`") || safe.endsWith("`") || safe === "" ? " " : "";
   return `${fence}${pad}${safe}${pad}${fence}`;
 }
-function cut(text, max) {
+function cut2(text, max) {
   if (text.length <= max) return text;
   const head = text.slice(0, max);
   return `${/[\uD800-\uDBFF]$/.test(head) ? head.slice(0, -1) : head}\u2026`;
@@ -5545,6 +6042,10 @@ function readPair(body) {
 }
 var ACCEPT_LINE = `To accept this anyway, add the label ${ACCEPT_LABEL}.`;
 var CREATE_LABEL_LINE = `To accept this anyway, create the label ${ACCEPT_LABEL} in this repository (formyl's token can't), then add it.`;
+function recordLine(r) {
+  if ("notRecorded" in r) return `Not recorded: ${md(r.notRecorded)}.`;
+  return `Decision recorded: [${md(r.id)}](${r.url}) \xB7 comparison sha256 ${md(r.comparisonSha256 ?? "none")} \xB7 policy sha256 ${md(r.policySha256 ?? "none")}`;
+}
 var ALL = { cases: Number.POSITIVE_INFINITY, rows: Number.POSITIVE_INFINITY, notes: Number.POSITIVE_INFINITY };
 var TRIES2 = [
   ALL,
@@ -5572,7 +6073,10 @@ function fitted(r, fit) {
 
 \u2026cut here to fit GitHub's limit for ${fit.what}: the run's page has all of it.
 `;
-  return cut(text, fit.limit - tail.length - 1) + tail;
+  const last = r.record ? `
+${recordLine(r.record)}
+` : "";
+  return cut2(text, fit.limit - tail.length - last.length - 1) + tail + last;
 }
 var STATUS = {
   passed: "PASSED",
@@ -5657,7 +6161,8 @@ function render(r, limits, fit) {
       if (limits.cases <= 0) break;
       out.push(...caseTable(t, limits.cases), "");
     }
-    out.push(traces(c), "");
+    const traced = traces(c);
+    if (traced !== null) out.push(traced, "");
     const limited = (r.compared.limited?.scorers.length ?? 0) + (r.compared.limited?.metrics.length ?? 0) + (r.compared.limited?.shares?.length ?? 0) > 0;
     const level = r.compared.level ?? 0.95;
     const at95 = level !== 0.95 && c.metrics.some((m) => metricKind(m) !== "judged" && !m.verdict && m.difference) ? " The intervals of metrics without a verdict (informational, or direction not set) are at 95%." : "";
@@ -5668,6 +6173,7 @@ function render(r, limits, fit) {
       out.push(setDirectionLine2(r.compared.project));
   }
   if (acceptable(r)) out.push("", r.labelMissing ? CREATE_LABEL_LINE : ACCEPT_LINE);
+  if (r.record) out.push("", recordLine(r.record));
   return `${out.join("\n").trimEnd()}
 `;
 }
@@ -5699,7 +6205,7 @@ function titleOutcome(e, r) {
   return "";
 }
 var setDirectionLine2 = (project) => `<sub>Set a metric\u2019s direction in the console (Project settings \u2192 Metrics) or with ${code(setMetricCommand(project))}.</sub>`;
-var named = (s, names) => isNamed({ ...s.scorer, valueType: s.valueType }, names);
+var named = (s, names) => isNamed2({ ...s.scorer, valueType: s.valueType }, names);
 var cells = (v) => v ? [
   signed(v.mean),
   interval(v),
@@ -5711,7 +6217,7 @@ var where = (p) => `only in ${p === "baseline" ? "the baseline" : "this run"}`;
 var shareName = (s) => `${md(s.metric)} ${s.side} ${String(s.threshold)}`;
 function table(c, names, limited, others, level) {
   const rows = [];
-  const onlyLimited = (s) => isNamed({ ...s.scorer, valueType: s.valueType }, limited?.scorers ?? []);
+  const onlyLimited = (s) => isNamed2({ ...s.scorer, valueType: s.valueType }, limited?.scorers ?? []);
   const metricRow = (m) => {
     const gating = m.builtIn && m.metric === "agent_error_rate" || (limited?.metrics.includes(m.metric) ?? false);
     const v = m.verdict;
@@ -5797,7 +6303,7 @@ function outcome(side) {
   const trial = side?.trials[0];
   if (!trial) return "";
   const text = trial.status === "error" ? `error: ${trial.error ?? ""}` : JSON.stringify(trial.outcome ?? null) ?? "null";
-  return md(cut(text, CELL_CHARS));
+  return md(cut2(text, CELL_CHARS));
 }
 function caseTable(t, max) {
   const lines = [`<details><summary>${html(t.scorer)}: the cases that changed most</summary>`, ""];
@@ -5808,7 +6314,7 @@ function caseTable(t, max) {
       "| case | baseline | this run | change | this run's outcome (first trial) |",
       "| --- | --- | --- | --- | --- |",
       ...shown2.map(
-        (x) => `| ${md(cut(x.caseKey, CELL_CHARS))} | ${score(x.baseline)} | ${score(x.candidate)} | ${signed(x.change)} | ${outcome(x.candidate)} |`
+        (x) => `| ${md(cut2(x.caseKey, CELL_CHARS))} | ${score(x.baseline)} | ${score(x.candidate)} | ${signed(x.change)} | ${outcome(x.candidate)} |`
       )
     );
     if (t.cases.length > shown2.length) lines.push("", `\u2026${t.cases.length - shown2.length} more left out to fit.`);
@@ -5817,6 +6323,7 @@ function caseTable(t, max) {
   return lines;
 }
 function traces(c) {
+  if (c.breakdown === void 0 && c.breakdownReason === null) return null;
   if (c.breakdown) {
     const bd = c.breakdown;
     const word = (v) => noiseCheck(v) === null ? ` (${verdictWord(v)})` : `, ${verdictCell(v)}`;
@@ -5861,7 +6368,7 @@ function checkOf(r) {
   return { conclusion, title: checkTitle(r), summary: renderSummary(r) };
 }
 var STATUS_DESCRIPTION_MAX = 140;
-function statusFor(check, targetUrl) {
+function statusFor(check, targetUrl, error) {
   const title = check.conclusion === "neutral" ? `Gray: ${check.title}` : check.title;
   const pieces = Array.from(title, (c) => INVISIBLE.test(c) ? shown(c) : c);
   let description = pieces.join("");
@@ -5873,11 +6380,12 @@ function statusFor(check, targetUrl) {
     }
     description += "\u2026";
   }
-  return { state: check.conclusion === "failure" ? "failure" : "success", description, targetUrl };
+  const state = error ? "error" : check.conclusion === "failure" ? "failure" : "success";
+  return { state, description, targetUrl };
 }
 
 // src/version.ts
-var VERSION2 = "0.7.0";
+var VERSION2 = "0.8.0";
 
 // src/workflow.ts
 import { randomUUID as randomUUID3 } from "node:crypto";
@@ -6022,11 +6530,18 @@ async function runAction(io) {
     } catch {
       throw new UsageError(`FORMYL_API_URL is not a URL: ${JSON.stringify(baseUrl)}`);
     }
-    return createApi({ baseUrl, apiKey: inputs.apiKey, ...io.fetch ? { fetch: io.fetch } : {} });
+    return createApi({
+      baseUrl,
+      apiKey: inputs.apiKey,
+      ...io.fetch ? { fetch: io.fetch } : {},
+      // api's waits before it asks again, as the Action's own (tests: at once).
+      ...io.sleep ? { sleep: io.sleep } : {}
+    });
   };
+  const seen = { policy: null, baselineRunId: null };
   if (labelEvent)
     try {
-      return await onLabel({ io, wf, inputs, event, api: apiFor(), github, consoleUrl, report, now });
+      return await onLabel({ io, wf, inputs, event, api: apiFor(), github, consoleUrl, report, now, seen });
     } catch (e) {
       wf.error(`the ${inputs.checkName} check is left as it is: ${message(e)}`);
       wf.output("gate-failed", "false");
@@ -6035,7 +6550,7 @@ async function runAction(io) {
   let ctx;
   let judged2;
   try {
-    ctx = { io, wf, inputs, event, api: apiFor(), github, consoleUrl, report, now };
+    ctx = { io, wf, inputs, event, api: apiFor(), github, consoleUrl, report, now, seen };
     judged2 = await evaluate(ctx);
   } catch (e) {
     report.status = "error";
@@ -6045,10 +6560,29 @@ async function runAction(io) {
     if (url && !report.run) report.run = { name: "the run", url };
     wf.error(message(e));
     wf.output("gate-failed", "false");
+    if (ctx) await recordError(ctx, e);
     await publish(wf, github, inputs, event, report);
     return 1;
   }
   return conclude(ctx, judged2);
+}
+async function recordError(ctx, e) {
+  if (!(e instanceof FormylError) || e instanceof Interrupted || e.runId === void 0 || e.runRole === "baseline")
+    return;
+  const { inputs, consoleUrl, report } = ctx;
+  const read = ctx.seen.policy ?? await policyFor(ctx, { quiet: true }).catch(() => null);
+  const outcome2 = await recordOnRun(ctx, {
+    runId: e.runId,
+    runUrl: e.runUrl ?? report.run?.url ?? runUrl(consoleUrl, inputs.project, e.runId, null),
+    baselineRunId: ctx.seen.baselineRunId,
+    decision: null,
+    error: { step: errorStepOf(e), message: e.message },
+    read: null,
+    inputs: null,
+    policy: read?.policy ?? null,
+    files: read?.files ?? []
+  });
+  warnNotRecorded(ctx, outcome2);
 }
 var MERGE_QUEUE_TITLE = "Judged on the pull request";
 var mergeQueueSentence = (checkName) => `formyl doesn't run the eval in the merge queue. The pull request's own ${code(checkName)} check decided: it let the pull request in.`;
@@ -6088,9 +6622,12 @@ async function basePolicy(github, pr, local) {
   const at2 = `the base commit ${pr.baseSha.slice(0, 7) || "(none)"}${pr.baseRef ? ` on ${pr.baseRef}` : ""}`;
   const where2 = `(the file at ${at2}, which sets the limits and the mode)`;
   const refuse = (problem, line = null) => new PolicyError(POLICY_FILE, line, `${problem} ${where2}`);
-  const unread = (problem, hint = false) => new BasePolicyUnread(`can't be read: ${problem} ${where2}`, hint);
+  const unread = (problem, hint = false) => ({
+    policy: new BasePolicyUnread(`can't be read: ${problem} ${where2}`, hint),
+    bytes: null
+  });
   if (!github)
-    return local === null ? null : unread("github-token is empty");
+    return local === null ? { policy: null, bytes: null } : unread("github-token is empty");
   if (!pr.baseSha) return unread("the event names no base commit");
   let file;
   try {
@@ -6099,19 +6636,20 @@ async function basePolicy(github, pr, local) {
     const hint = e instanceof GithubError && e.status === 403 && NOT_PERMITTED.test(e.message);
     return unread(`${e.message}${hint ? ". The token (github-token) needs contents: read" : ""}`, hint);
   }
-  if (file === null) return null;
+  if (file === null) return { policy: null, bytes: null };
+  const bytes = file.bytes;
   const tooLarge = `larger than 64 KiB (${MAX_BYTES} bytes); a policy file is at most that`;
-  if (file.size > MAX_BYTES || file.bytes === null || file.bytes.length > MAX_BYTES) return refuse(tooLarge);
+  if (file.size > MAX_BYTES || bytes === null || bytes.length > MAX_BYTES) return { policy: refuse(tooLarge), bytes };
   let text;
   try {
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(file.bytes);
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
-    return refuse("isn't UTF-8 text");
+    return { policy: refuse("isn't UTF-8 text"), bytes };
   }
   try {
-    return parsePolicy(text, POLICY_FILE);
+    return { policy: parsePolicy(text, POLICY_FILE), bytes };
   } catch (e) {
-    if (e instanceof PolicyError) return refuse(problemOf(e), e.line);
+    if (e instanceof PolicyError) return { policy: refuse(problemOf(e), e.line), bytes };
     throw e;
   }
 }
@@ -6134,15 +6672,39 @@ function mergePolicies(base, own) {
     changed: rulesOf(base) !== rulesOf(own)
   };
 }
-async function policyFor(ctx) {
-  const own = await readPolicy(ctx.io.cwd, ctx.io.env);
-  if (!ctx.event.pr) return { policy: own, changed: false };
-  if (!ctx.github && own === null) ctx.wf.warning(BASE_UNREAD_WARNING);
-  return mergePolicies(await basePolicy(ctx.github, ctx.event.pr, own), own);
+async function policyFor(ctx, opts = {}) {
+  const read = await readPolicyFile(ctx.io.cwd, ctx.io.env);
+  const own = read.policy;
+  const pr = ctx.event.pr;
+  const ownFile = own === null ? [] : [
+    policyFileOf({
+      role: "own",
+      path: read.file?.path ?? POLICY_FILE,
+      commit: pr?.headSha || ctx.report.head || null,
+      bytes: read.file?.bytes ?? null,
+      // A file refused before it was read says why; one read has its hash (and its error is the policy's).
+      ...read.file === null && own instanceof PolicyError ? { error: own.message } : {},
+      keepText: true
+    })
+  ];
+  if (!pr) return { policy: own, changed: false, files: ownFile };
+  if (!ctx.github && own === null && !opts.quiet) ctx.wf.warning(BASE_UNREAD_WARNING);
+  const base = await basePolicy(ctx.github, pr, own);
+  const baseFile = base.policy === null ? [] : [
+    policyFileOf({
+      role: "base",
+      path: POLICY_FILE,
+      commit: pr.baseSha || null,
+      bytes: base.bytes,
+      ...base.bytes === null && base.policy instanceof PolicyError ? { error: base.policy.message } : {},
+      keepText: true
+    })
+  ];
+  return { ...mergePolicies(base.policy, own), files: [...baseFile, ...ownFile] };
 }
 function limitedOnly(c, limited, named2) {
   const one = (a, b) => a === b || c.scorers.some(
-    (s) => isNamed({ ...s.scorer, valueType: s.valueType }, [a]) && isNamed({ ...s.scorer, valueType: s.valueType }, [b])
+    (s) => isNamed2({ ...s.scorer, valueType: s.valueType }, [a]) && isNamed2({ ...s.scorer, valueType: s.valueType }, [b])
   );
   return limited.filter((l) => !named2.some((n) => one(n, l)));
 }
@@ -6169,6 +6731,7 @@ async function evaluate(ctx) {
   const today = todayUtc(ctx.now().getTime());
   const early = inputs.budget !== void 0 ? await policyFor(ctx) : null;
   if (early) {
+    ctx.seen.policy = early;
     const p = early.policy;
     if (p instanceof PolicyError)
       throw new UsageError(`budget needs a limit in ${POLICY_FILE} to stop on, and it has an error: ${p.message}`);
@@ -6245,7 +6808,12 @@ async function evaluate(ctx) {
         async (at2, _runId, pass) => {
           const baseline = pass.paired ? { kind: "run", id: pass.paired.baseline.run.id } : inputs.baseline === "main" ? pinned ?? { kind: "default-branch" } : null;
           if (!baseline) return { decision: null, result: null };
-          const compared2 = await compareRun(pass.result, pass.paired, baseline, policy2, at2);
+          if (pass.paired) ctx.seen.baselineRunId = pass.paired.baseline.run.id;
+          const compared2 = await onRun(
+            pass.result,
+            pass.paired,
+            () => compareRun(pass.result, pass.paired, baseline, policy2, at2)
+          );
           if (!compared2.found) return { decision: null, result: { compared: compared2, at: at2 } };
           if (baseline.kind === "default-branch") pinned = { kind: "default-branch", pinned: compared2.baseline };
           return {
@@ -6266,6 +6834,7 @@ async function evaluate(ctx) {
   } finally {
     await base?.remove();
   }
+  if (paired) ctx.seen.baselineRunId = paired.baseline.run.id;
   report.run = { name: result.run.name, url: result.url };
   report.dataset = `${result.dataset.name}@${result.dataset.version}`;
   wf.output("run-id", result.run.id);
@@ -6289,9 +6858,11 @@ async function evaluate(ctx) {
     throw new Interrupted(
       `interrupted: the run stays running with the outputs it has (${result.url}). Finish it with formyl eval --project ${inputs.project} --resume ${result.run.id} -- bash -c '<command>'`
     );
-  const { policy, changed } = early ?? await policyFor(ctx);
+  const read = early ?? await policyFor(ctx);
+  ctx.seen.policy = read;
+  const { policy, changed, files } = read;
   const unsent = result.problems.length;
-  const compare = (baseline) => looked ? Promise.resolve(looked.compared) : compareRun(result, paired, baseline, policy);
+  const compare = (baseline) => looked ? Promise.resolve(looked.compared) : onRun(result, paired, () => compareRun(result, paired, baseline, policy));
   let compared;
   let baselineLabel;
   let besides = [];
@@ -6317,6 +6888,7 @@ async function evaluate(ctx) {
     run: { id: result.run.id, dataset: result.dataset, workspace: result.workspace },
     compared,
     policy,
+    files,
     changed,
     unsent,
     today,
@@ -6324,6 +6896,17 @@ async function evaluate(ctx) {
     besides,
     ...looked ? { sequential: looked.at } : {}
   });
+}
+async function onRun(run, paired, check) {
+  try {
+    return await check();
+  } catch (e) {
+    if (e instanceof FormylError && e.runId === void 0) {
+      e.runId = run.run.id;
+      if (paired) e.runRole = "candidate";
+    }
+    throw e;
+  }
 }
 var noBaselineOn = (dataset, baseRef) => `no baseline: ${dataset.name}@${dataset.version} has no finished run on ${baseRef} (the branch this pull request merges into)`;
 var noBaselineBesides = (nearby, dataset, baseRef) => [
@@ -6333,7 +6916,8 @@ var noBaselineBesides = (nearby, dataset, baseRef) => [
 var EMPTY_NEARBY = { otherVersion: null, newest: null, running: null };
 async function judge(ctx, q) {
   const { wf, inputs, api, report } = ctx;
-  const { compared, policy, changed, unsent, today } = q;
+  const { compared, policy, changed, unsent, today, record } = q;
+  const recorded = record ? record.inputs : null;
   const limits = limitedNames(policy instanceof PolicyError ? null : policy);
   const fill = (d, none, extra2) => {
     report.decision = d;
@@ -6351,7 +6935,9 @@ async function judge(ctx, q) {
     runId: q.run.id,
     baselineLabel: q.baselineLabel ?? null,
     unsent,
-    policy
+    policy,
+    files: q.files,
+    ...record?.pullRequest ? { pullRequest: record.pullRequest } : {}
   };
   if (!compared.found) {
     const none = compared.none;
@@ -6359,9 +6945,19 @@ async function judge(ctx, q) {
     return {
       ...base,
       baselineRunId: null,
+      read: null,
       none,
+      inputsWith: (acceptedBy) => recorded ? { ...recorded, acceptedBy } : {
+        kind: "no_baseline",
+        none,
+        requireBaseline: inputs.requireBaseline,
+        unsent,
+        acceptedBy,
+        today,
+        policyChanged: changed
+      },
       decideWith: (acceptedBy) => {
-        const d = decideNoBaseline({
+        const d = record ? decideFromRecord(record, { acceptedBy }) : decideNoBaseline({
           none,
           requireBaseline: inputs.requireBaseline,
           policy,
@@ -6377,18 +6973,20 @@ async function judge(ctx, q) {
   }
   const { comparison } = compared;
   const c = comparison.candidates[0];
+  const named2 = recorded?.kind === "compared" ? recorded.named : inputs.scorers;
+  const project = recorded?.kind === "compared" && recorded.project !== null ? recorded.project : inputs.project;
   const judged2 = compared.judged;
   report.compared = {
     comparison,
     named: judged2,
     limited: {
-      scorers: limitedOnly(c, compared.limited, inputs.scorers),
+      scorers: limitedOnly(c, compared.limited, named2),
       metrics: limits.metrics,
       shares: limits.shares
     },
     narrowed: compared.narrowed,
-    project: inputs.project,
-    baselineUrl: runUrl(ctx.consoleUrl, inputs.project, comparison.baseline.id, q.run.workspace),
+    project,
+    baselineUrl: runUrl(ctx.consoleUrl, project, comparison.baseline.id, q.run.workspace),
     comparisonUrl: compared.url,
     ...q.baselineLabel ? { baselineLabel: q.baselineLabel } : {},
     ...q.sequential ? { level: q.sequential.level } : {},
@@ -6403,9 +7001,24 @@ async function judge(ctx, q) {
     ...base,
     // The run the Action asked to compare with (api answers the same one as the comparison's baseline).
     baselineRunId: compared.baseline.id,
+    read: compared.read,
     none: null,
+    inputsWith: (acceptedBy) => recorded ? { ...recorded, acceptedBy } : {
+      kind: "compared",
+      named: inputs.scorers,
+      allowUncompared: inputs.allowUncompared,
+      allowUncomparedName: "allow-uncompared",
+      missing: compared.missing,
+      unsent,
+      acceptedBy,
+      today,
+      policyChanged: changed,
+      project: inputs.project,
+      trials,
+      sequential: q.sequential ? { at: q.sequential, namedWithoutLimit: compared.namedWithoutLimit, pairwiseNamed: [] } : null
+    },
     decideWith: (acceptedBy) => {
-      const d = decide(c, {
+      const d = record ? decideFromRecord(record, { acceptedBy }) : decide(c, {
         named: inputs.scorers,
         policy,
         missing: compared.missing,
@@ -6419,10 +7032,10 @@ async function judge(ctx, q) {
         trials,
         ...q.sequential ? { sequential: q.sequential } : {}
       });
-      report.explanation = explainComparison(c, inputs.scorers, d, {
+      report.explanation = explainComparison(c, named2, d, {
         missing: compared.missing,
         names: ACTION_NAMES,
-        project: inputs.project,
+        project,
         // How many cases would likely prove each unproven limit, asked once with the comparison: the label's events
         // decide again with the same.
         estimates: compared.estimates,
@@ -6433,7 +7046,63 @@ async function judge(ctx, q) {
     }
   };
 }
-async function finish(ctx, judged2, decision) {
+async function recordOnRun(ctx, q) {
+  const { event, api, io, report } = ctx;
+  const pr = event.pr;
+  const pullRequest = q.pullRequest ?? (pr?.headSha && pr.baseSha ? { repository: pr.baseRepo, number: pr.number, headSha: pr.headSha, baseSha: pr.baseSha } : null);
+  let outcome2;
+  try {
+    const made = buildRecord({
+      client: { name: "action", version: VERSION2 },
+      rulesHash: RULES_HASH,
+      candidateRunId: q.runId,
+      baselineRunId: q.baselineRunId,
+      decision: q.decision,
+      ...q.error ? { error: q.error } : {},
+      read: q.read,
+      policy: { decided: q.policy, files: q.files },
+      inputs: q.inputs,
+      ...pullRequest ? { pullRequest } : {}
+    });
+    outcome2 = await writeRecord(
+      api,
+      q.runId,
+      { body: fitRecord(made.body), idempotencyKey: made.idempotencyKey },
+      io.signal ? { signal: io.signal } : {}
+    );
+  } catch (e) {
+    outcome2 = {
+      state: "not_recorded",
+      reason: e instanceof RecordUnstorable ? e.reason : e instanceof Error ? e.message : String(e)
+    };
+  }
+  if (outcome2.state === "recorded")
+    report.record = {
+      id: outcome2.id,
+      url: `${q.runUrl}#decisions`,
+      comparisonSha256: outcome2.comparisonSha256,
+      policySha256: outcome2.policySha256
+    };
+  else if (outcome2.state === "not_recorded") report.record = { notRecorded: notRecordedReason(outcome2.reason) };
+  else delete report.record;
+  return outcome2;
+}
+var recordDecision = (ctx, judged2, decision, acceptedBy) => recordOnRun(ctx, {
+  runId: judged2.runId,
+  runUrl: ctx.report.run?.url ?? runUrl(ctx.consoleUrl, ctx.inputs.project, judged2.runId, null),
+  baselineRunId: judged2.baselineRunId,
+  decision,
+  read: judged2.read,
+  inputs: judged2.inputsWith(acceptedBy),
+  policy: judged2.policy,
+  files: judged2.files,
+  ...judged2.pullRequest ? { pullRequest: judged2.pullRequest } : {}
+});
+function warnNotRecorded(ctx, outcome2) {
+  const r = ctx.report.record;
+  if (outcome2.state === "not_recorded" && r && "notRecorded" in r) ctx.wf.warning(`Not recorded: ${r.notRecorded}.`);
+}
+async function finish(ctx, judged2, decision, outcome2) {
   const { wf, event, api, io, report } = ctx;
   if (judged2.none !== null && decision.colour !== "red")
     wf.notice(`${judged2.none}. Nothing to compare; the check is gray, not green (require-baseline makes it red).`);
@@ -6446,7 +7115,8 @@ async function finish(ctx, judged2, decision) {
     );
   for (const w of report.warnings) wf.warning(w);
   for (const r of report.reasons) (decision.colour === "red" ? wf.error : wf.warning)(r);
-  if (judged2.policy !== null || decision.why === "accepted") {
+  warnNotRecorded(ctx, outcome2);
+  if ((judged2.policy !== null || decision.why === "accepted") && needsAcceptance(decision, outcome2)) {
     const pr = event.pr;
     const signal = io.signal;
     try {
@@ -6519,15 +7189,16 @@ async function settle(ctx, judged2, pr, written, rewrite, strict) {
   }
   for (let round = 0; ; round++) {
     const decision = judged2.decideWith(seen.by);
+    const outcome2 = await recordDecision(ctx, judged2, decision, seen.by);
     await postCheck(wf, github, inputs, pr, report);
     const body = renderComment(report);
     if (body !== written) {
       await rewrite(body);
       written = body;
     }
-    if (round >= LABEL_ROUNDS) return decision;
+    if (round >= LABEL_ROUNDS) return { decision, outcome: outcome2 };
     const again = await labelled(ctx, pr);
-    if (!again || again.on === seen.on && again.by === seen.by) return decision;
+    if (!again || again.on === seen.on && again.by === seen.by) return { decision, outcome: outcome2 };
     seen = again;
   }
 }
@@ -6562,8 +7233,9 @@ async function conclude(ctx, judged2) {
   const pr = event.pr;
   let decision = judged2.decideWith(null);
   if (!pr) {
+    const outcome3 = await recordDecision(ctx, judged2, decision, null);
     wf.summary(renderComment(report));
-    return finish(ctx, judged2, decision);
+    return finish(ctx, judged2, decision, outcome3);
   }
   const live = github && !fromFork(pr) ? github : null;
   if (live) {
@@ -6573,13 +7245,25 @@ async function conclude(ctx, judged2) {
     if (acceptable(report)) await ensureAcceptLabel(ctx, live);
   }
   if (fromFork(pr)) wf.notice(FORK_CHECK_NOTICE);
-  const written = renderComment(report);
-  await comment(wf, github, pr, report, written);
-  if (live && pr.headSha)
-    decision = await settle(ctx, judged2, pr, written, (body) => comment(wf, live, pr, report, body), false);
-  else await postCheck(wf, github, inputs, pr, report);
+  let outcome2;
+  if (live && pr.headSha) {
+    const written = renderComment(report);
+    await comment(wf, github, pr, report, written);
+    ({ decision, outcome: outcome2 } = await settle(
+      ctx,
+      judged2,
+      pr,
+      written,
+      (body) => comment(wf, live, pr, report, body),
+      false
+    ));
+  } else {
+    outcome2 = await recordDecision(ctx, judged2, decision, null);
+    await comment(wf, github, pr, report, renderComment(report));
+    await postCheck(wf, github, inputs, pr, report);
+  }
   wf.summary(renderComment(report));
-  return finish(ctx, judged2, decision);
+  return finish(ctx, judged2, decision, outcome2);
 }
 async function trustedRuns(ctx, pr, pair) {
   const { api, inputs } = ctx;
@@ -6628,6 +7312,168 @@ async function scorersOf(api, project, run) {
     all.push(s);
   return all.filter((s) => run.scorers.includes(s.id)).map(runScorerOf);
 }
+var NOT_USED = {
+  left_out: "a record without its comparison is not used",
+  // Defensive: stripped summaries are never matched, but one can be stripped between listDecisions and getDecision
+  // (its baseline run deleted meanwhile).
+  stripped: "a record whose baseline run was deleted is not used",
+  execution_error: "a record of an execution error is not used",
+  format: "a record this Action can't read is not used"
+};
+async function recordForLabel(api, candidateId, pair, wf, signal) {
+  const short = pair.head.slice(0, 7);
+  const live = "deciding again on the live comparison";
+  const unread = (e) => {
+    if (e instanceof Interrupted) throw e;
+    wf.warning(`couldn't read ${short}'s decision record (${e instanceof ApiError ? e.status : message(e)}): ${live}`);
+    return null;
+  };
+  const none = () => {
+    wf.log(`no record of ${short}'s decision: ${live}`);
+    return null;
+  };
+  const sameRun = (a, b) => a === null ? b === null : a.toLowerCase() === b?.toLowerCase();
+  const ours = (d) => d.client.name === "action" && d.pullRequest?.headSha === pair.head && sameRun(d.baselineRunId, pair.baseline) && // Stripping nulls a record's baseline, so a stripped record is never this pair's check (with a baseline or not).
+  !d.stripped;
+  const MOST = 100;
+  let newest;
+  let cursor = null;
+  for (let read = 0; newest === void 0 && read < MOST; ) {
+    let page;
+    try {
+      page = await api.listDecisions(candidateId, cursor, MOST - read, signal);
+    } catch (e) {
+      return e instanceof ApiError && e.status === 404 && cursor === null ? none() : unread(e);
+    }
+    const items = page.decisions.slice(0, MOST - read);
+    read += items.length;
+    newest = items.find(ours);
+    cursor = page.nextCursor;
+    if (cursor === null || items.length === 0) break;
+  }
+  if (!newest) return none();
+  let why = unreplayable(newest, { summary: true });
+  let leftOut = newest.comparison?.leftOut ?? null;
+  if (why === null) {
+    let record;
+    try {
+      record = await api.getDecision(newest.id, signal);
+    } catch (e) {
+      return unread(e);
+    }
+    why = unreplayable(record);
+    if (why === null) return record;
+    leftOut = record.comparison?.leftOut ?? null;
+  }
+  const reason = why === "left_out" && leftOut === "too_large" ? "a record left out for size is not used" : NOT_USED[why];
+  wf.log(`${reason} (${short}'s latest decision record): ${live}`);
+  return null;
+}
+function decidableFrom(record) {
+  const policy = policyOfRecord(record);
+  const limited = limitedNames(policy instanceof PolicyError ? null : policy);
+  const c = record.comparison;
+  if (c !== null) narrowingOf(c.request, limited.scorers);
+  decideFromRecord(record, { acceptedBy: null });
+}
+var projectOf = (record, input2) => {
+  const i = record?.inputs;
+  return i?.kind === "compared" && i.project !== null ? i.project : input2;
+};
+function policyOfRecord(record) {
+  const policy = recordedPolicy(record.policy);
+  if (!(policy instanceof PolicyError)) return policy;
+  const base = record.policy.files.find((f) => f.role === "base");
+  const prefix = `${POLICY_FILE}: can't be read: `;
+  if (!base || base.sha256 !== null || base.error !== policy.message || !policy.message.startsWith(prefix))
+    return policy;
+  const problem = policy.message.slice(`${POLICY_FILE}: `.length);
+  return new BasePolicyUnread(problem, policy.message.includes("The token (github-token) needs contents: read"));
+}
+async function liveBreakdown(api, request, signal) {
+  try {
+    const r = await api.send(
+      "reading the comparison again for its traces",
+      (tried) => api.client.GET("/v1/comparisons", { params: { query: request }, ...tried ? { signal: tried } : {} }),
+      // Advice: within the estimates' deadlines, never holding the check up longer.
+      {
+        retry: true,
+        tryTimeoutMs: ESTIMATE_TIMEOUT_MS,
+        budgetMs: ESTIMATE_TIMEOUT_MS * 2,
+        ...signal ? { signal } : {}
+      }
+    );
+    const first = r.body?.candidates?.[0];
+    if (!first) return null;
+    return { breakdown: first.breakdown ?? null, breakdownReason: first.breakdownReason ?? null };
+  } catch (e) {
+    if (e instanceof Interrupted) throw e;
+    return null;
+  }
+}
+async function fromRecord(ctx, record, candidate, workspace, nearby) {
+  const { api, inputs, io, wf } = ctx;
+  const i = record.inputs;
+  const policy = policyOfRecord(record);
+  const files = record.policy.files.map(
+    (f) => ({
+      role: f.role,
+      path: f.path,
+      commit: f.commit,
+      sha256: f.sha256,
+      text: f.text,
+      error: f.error
+    })
+  );
+  const of = { policy, files, changed: i.policyChanged, today: i.today };
+  if (i.kind === "no_baseline")
+    return { ...of, look: null, compared: { found: false, none: i.none, nearby: nearby ?? EMPTY_NEARBY } };
+  const c = record.comparison;
+  const recordedBody = c.body;
+  const first = recordedBody.candidates[0];
+  const baselineId = record.baselineRunId;
+  const project = projectOf(record, inputs.project);
+  const live = await liveBreakdown(api, c.request, io.signal);
+  const { breakdown: _, ...kept } = first;
+  const shown2 = live ? { ...kept, ...live } : { ...kept, breakdownReason: null };
+  const comparison = {
+    ...recordedBody,
+    candidates: [shown2, ...recordedBody.candidates.slice(1)]
+  };
+  const limited = limitedNames(policy instanceof PolicyError ? null : policy);
+  const scorers = await scorersOf(api, project, candidate);
+  const { judged: judged2, namedWithoutLimit } = judgedScorers(i.named, limited.scorers, scorers);
+  const { narrowed, narrowedTo } = narrowingOf(c.request, limited.scorers);
+  const look = i.sequential?.at ?? null;
+  const early = look !== null && !look.last;
+  const { limits } = decideFromRecord(record);
+  const asked = early ? [] : limits.filter(asksEstimate);
+  if (asked.length > 0) wf.log(`estimating how many cases would prove each ${limitWord(asked, true)}`);
+  const estimates = early ? {} : await fetchLimitEstimates(api, {
+    baseline: baselineId,
+    candidate: candidate.id,
+    comparison: first,
+    limits,
+    ...io.signal ? { signal: io.signal } : {}
+  });
+  return {
+    ...of,
+    look,
+    compared: {
+      found: true,
+      baseline: { id: baselineId },
+      comparison,
+      narrowed,
+      url: comparisonUrl(ctx.consoleUrl, project, baselineId, [candidate.id], narrowedTo, workspace),
+      missing: i.missing,
+      judged: judged2,
+      limited: limited.scorers,
+      namedWithoutLimit,
+      estimates,
+      read: { fromRecord: { sha256: c.sha256, request: c.request, signature: c.signature } }
+    }
+  };
+}
 async function onLabel(ctx) {
   const { wf, github, inputs, api, report, io } = ctx;
   const pr = ctx.event.pr;
@@ -6654,7 +7500,22 @@ async function onLabel(ctx) {
   const at2 = { repository: pr.baseRepo, pr: pr.number, marker: report.marker, check: inputs.checkName };
   if (!sameMac(pairMac(inputs.apiKey, at2, fields), mac))
     return refuse("it isn't as formyl wrote it (or the api-key has changed since)");
-  const away = await notCheckedOut(io, pr);
+  const runs = await trustedRuns(ctx, pr, pair);
+  if (typeof runs === "string") return refuse(runs);
+  const { candidate } = runs;
+  let record = await recordForLabel(api, candidate.id, pair, wf, io.signal ?? void 0);
+  if (record)
+    try {
+      decidableFrom(record);
+    } catch (e) {
+      if (e instanceof Interrupted) throw e;
+      wf.log(
+        `${short}'s decision record ${record.id} can't be decided from (${terminalText((e instanceof Error ? e.message : String(e)).replace(/\s+/g, " "))}): deciding again on the live comparison`
+      );
+      record = null;
+    }
+  const project = projectOf(record, inputs.project);
+  const away = record ? null : await notCheckedOut(io, pr);
   if (away) {
     wf.error(
       `the label's job needs this pull request checked out (actions/checkout) to read its ${POLICY_FILE}: ${away}. The ${terminalText(inputs.checkName)} check is left as it is.`
@@ -6662,49 +7523,54 @@ async function onLabel(ctx) {
     wf.output("gate-failed", "false");
     return 1;
   }
-  const runs = await trustedRuns(ctx, pr, pair);
-  if (typeof runs === "string") return refuse(runs);
-  const { candidate } = runs;
-  const look = pair.baseline === null ? null : await stoppedLook(api, inputs.project, candidate);
-  const today = todayUtc(ctx.now().getTime());
-  const { policy, changed } = await policyFor(ctx);
-  if (policy instanceof BasePolicyUnread) throw new FormylError(policy.message);
   const dataset = candidate.dataset;
-  const workspace = await api.workspacePublicId();
-  const signal = io.signal;
-  const nearby = pair.baseline === null && inputs.baseline === "main" ? await findNearby(api, {
-    project: inputs.project,
-    dataset,
-    branch: pr.baseRef,
-    exclude: candidate.id
-  }) : null;
-  const compared = pair.baseline === null ? { found: false, none: noBaselineOn(dataset, pr.baseRef), nearby: nearby ?? EMPTY_NEARBY } : await compareWithBaseline(
-    api,
-    {
-      project: inputs.project,
-      runId: candidate.id,
-      dataset,
-      scorers: await scorersOf(api, inputs.project, candidate),
-      named: inputs.scorers,
-      baseline: { kind: "run", id: pair.baseline },
-      ...pr.baseRef ? { baselineBranch: pr.baseRef } : {},
-      cwd: io.cwd,
-      env: io.env,
-      scoresTimeoutMs: inputs.scoresTimeoutMs,
-      scoresTimeoutName: "scores-timeout",
-      consoleUrl: ctx.consoleUrl,
-      workspace,
-      ...inputs.allowUncompared ? { allowUncompared: true } : {},
-      allowUncomparedName: "allow-uncompared",
-      policy,
-      today,
-      unsent: pair.unsent,
-      ...signal ? { signal } : {},
-      ...look ? { level: look.level, sequential: look } : {}
-    },
-    wf.log
-  );
-  const url = runUrl(ctx.consoleUrl, inputs.project, candidate.id, workspace);
+  let on;
+  let workspace;
+  let nearby;
+  const nearbyNow = () => pair.baseline === null && inputs.baseline === "main" ? findNearby(api, { project, dataset, branch: pr.baseRef, exclude: candidate.id }) : Promise.resolve(null);
+  if (record) {
+    workspace = await api.workspacePublicId();
+    nearby = await nearbyNow();
+    wf.log(`deciding from ${short}'s decision record ${record.id}: its comparison, policy and inputs`);
+    on = await fromRecord(ctx, record, candidate, workspace, nearby);
+  } else {
+    const look2 = pair.baseline === null ? null : await stoppedLook(api, inputs.project, candidate);
+    const today2 = todayUtc(ctx.now().getTime());
+    const { policy: policy2, changed: changed2, files: files2 } = await policyFor(ctx);
+    if (policy2 instanceof BasePolicyUnread) throw new FormylError(policy2.message);
+    workspace = await api.workspacePublicId();
+    const signal = io.signal;
+    nearby = await nearbyNow();
+    const compared2 = pair.baseline === null ? { found: false, none: noBaselineOn(dataset, pr.baseRef), nearby: nearby ?? EMPTY_NEARBY } : await compareWithBaseline(
+      api,
+      {
+        project: inputs.project,
+        runId: candidate.id,
+        dataset,
+        scorers: await scorersOf(api, inputs.project, candidate),
+        named: inputs.scorers,
+        baseline: { kind: "run", id: pair.baseline },
+        ...pr.baseRef ? { baselineBranch: pr.baseRef } : {},
+        cwd: io.cwd,
+        env: io.env,
+        scoresTimeoutMs: inputs.scoresTimeoutMs,
+        scoresTimeoutName: "scores-timeout",
+        consoleUrl: ctx.consoleUrl,
+        workspace,
+        ...inputs.allowUncompared ? { allowUncompared: true } : {},
+        allowUncomparedName: "allow-uncompared",
+        policy: policy2,
+        today: today2,
+        unsent: pair.unsent,
+        ...signal ? { signal } : {},
+        ...look2 ? { level: look2.level, sequential: look2 } : {}
+      },
+      wf.log
+    );
+    on = { compared: compared2, policy: policy2, files: files2, changed: changed2, today: today2, look: look2 };
+  }
+  const { compared, policy, changed, files, today, look } = on;
+  const url = runUrl(ctx.consoleUrl, project, candidate.id, workspace);
   report.run = { name: candidate.name, url };
   report.dataset = `${dataset.name}@${dataset.version}`;
   report.head = pr.headSha;
@@ -6716,12 +7582,14 @@ async function onLabel(ctx) {
     run: { id: candidate.id, dataset, workspace },
     compared,
     policy,
+    files,
     changed,
     unsent: pair.unsent,
     today,
     ...pair.baselineLabel ? { baselineLabel: pair.baselineLabel } : {},
     ...nearby ? { besides: noBaselineBesides(nearby, dataset, pr.baseRef) } : {},
-    ...look ? { sequential: look } : {}
+    ...look ? { sequential: look } : {},
+    ...record ? { record } : {}
   });
   const required2 = await requiredFor(wf, github, inputs.checkName, pr.baseRef);
   if (required2) report.required = required2;
@@ -6738,9 +7606,9 @@ async function onLabel(ctx) {
     }
     await comment(wf, github, pr, report, body);
   };
-  const decision = await settle(ctx, judged2, pr, null, rewrite, true);
+  const { decision, outcome: outcome2 } = await settle(ctx, judged2, pr, null, rewrite, true);
   wf.summary(renderComment(report));
-  return finish(ctx, judged2, decision);
+  return finish(ctx, judged2, decision, outcome2);
 }
 function forkReport(inputs, now) {
   return {
@@ -6760,7 +7628,7 @@ function forkReport(inputs, now) {
 function unnamedWorse(c, named2, limitedMetrics) {
   const notes = [];
   for (const s of c.scorers)
-    if (s.presentIn === "both" && s.verdict?.kind === "worse" && !isNamed({ ...s.scorer, valueType: s.valueType }, named2))
+    if (s.presentIn === "both" && s.verdict?.kind === "worse" && !isNamed2({ ...s.scorer, valueType: s.valueType }, named2))
       notes.push(
         `${s.scorer.name} is worse, but scorers doesn't name it, so it doesn't fail the check: ${describeVerdict(s.verdict)}`
       );
@@ -6771,7 +7639,7 @@ function unnamedWorse(c, named2, limitedMetrics) {
 }
 async function caseTables(api, baseline, candidate, c, named2, wf) {
   const scorers = c.scorers.filter(
-    (s) => s.presentIn === "both" && s.verdict !== null && (s.verdict.kind === "worse" || isNamed({ ...s.scorer, valueType: s.valueType }, named2))
+    (s) => s.presentIn === "both" && s.verdict !== null && (s.verdict.kind === "worse" || isNamed2({ ...s.scorer, valueType: s.valueType }, named2))
   ).slice(0, CASE_TABLES);
   const tables = [];
   for (const s of scorers) {
@@ -6899,7 +7767,10 @@ async function requiredFor(wf, github, check, base) {
 }
 async function postCheck(wf, github, inputs, pr, report) {
   if (fromFork(pr)) return;
-  await postCheckOn(wf, github, inputs, pr.headSha, checkOf(report), { runUrl: report.run?.url ?? null });
+  await postCheckOn(wf, github, inputs, pr.headSha, checkOf(report), {
+    runUrl: report.run?.url ?? null,
+    error: report.status === "error"
+  });
 }
 async function postCheckOn(wf, github, inputs, sha, check, opts) {
   if (!github) {
@@ -6920,7 +7791,7 @@ async function postCheckOn(wf, github, inputs, sha, check, opts) {
     if (e instanceof GithubError && e.status === 403) wf.warning(`${CHECKS_WRITE} (GitHub answered ${e.message})`);
     else wf.warning(`formyl can't post its check: ${message(e)}`);
   }
-  const status = statusFor(check, url);
+  const status = statusFor(check, url, opts.error ?? false);
   if (opts.description !== void 0) status.description = opts.description;
   try {
     await github.postStatus(sha, inputs.checkName, status);

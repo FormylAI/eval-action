@@ -128,7 +128,7 @@ The Action writes with `github-token`, the job's `GITHUB_TOKEN` by default. The 
 | Permission | What it's for | Without it |
 | --- | --- | --- |
 | `contents: read` | `actions/checkout`; the base commit's `.formyl/policy.yml`, read through GitHub's API; the base branch's required checks | in a private repository the checkout fails and nothing is posted (a required `formyl` waits). Where the checkout still works, `formyl` is red: `Failed: can't read .formyl/policy.yml at the base commit (github-token needs contents: read)` |
-| `pull-requests: write` | the comment; the pull request's labels, and who added one; making the `formyl: accept` label | the Action warns, and the job summary has the comparison. With no comment, the label has nothing to decide again on |
+| `pull-requests: write` | the comment; the pull request's labels, and who added one; making the `formyl: accept` label | the Action warns, and the job summary has the comparison. With no comment, the label has nothing to decide on |
 | `statuses: write` | the `formyl` status, the one to require | the Action warns (`formyl can't post its status: the token needs statuses: write (the job's permissions)`), and a required `formyl` waits |
 | `checks: write` | the report, the `formyl / report` check | the Action warns (`formyl can't post its check: give the workflow checks: write`); the status is still posted, its link going to formyl's run |
 
@@ -147,14 +147,19 @@ the check `formyl / report`:
 | Green | `success` | `success` | allowed | every limit proven, no regression, nothing formyl couldn't judge; or no limits set and the gate passes |
 | Gray | `success`, its description starting `Gray:` | `neutral` | allowed | merge allowed, **not proven**: no baseline to compare against ("Limits not tested"); accepted by the label ("Accepted by @login, not proven"); passed by an exception in the policy file; a failure let pass by the policy file's `mode: warn`; or a limit on a score with no known range, within its 95% interval (`Passed: limits passed, not proven`) |
 | Red | `failure` | `failure` | blocked | a limit not proven, a real regression, or something formyl couldn't judge |
+| Error | `error` | `failure` | blocked | the eval didn't finish: formyl refused or didn't answer, scores came late, an unknown dataset or scorer, or an empty `api-key` |
 
 - **The status's description says the outcome**, the report's title: `Passed: inconclusive`, `Failed: limit not
   proven`, `Gray: Accepted by @login, not proven`. Gray says `Gray:` first, so a reader of the required checks can tell
   it from green. Its link opens the report.
 - **A person moves red to gray, never to green.** The label and the policy file's exceptions give gray.
-- **The job's own result mirrors the colour:** it fails when `formyl` is red, and succeeds when it's green or gray.
-- **An eval that can't finish is red**, with the error: formyl refused or didn't answer, an error in
-  `.formyl/policy.yml`, an empty `api-key`.
+- **The job's own result mirrors the colour:** it fails when `formyl` is red or an error, and succeeds when it's green
+  or gray.
+- **An eval that can't finish is an error**, not red: formyl refused or didn't answer, scores came late, an unknown
+  dataset or scorer, or an empty `api-key`. The status's state is `error`, which blocks the merge as `failure` does; the
+  report's conclusion is `failure` (a check run has no error state), its title `Failed: the eval did not finish`, and
+  the comment's heading says ERROR.
+- **An error in `.formyl/policy.yml` is red** (`failure`): the file is yours to fix.
 
 ## Requiring formyl
 
@@ -297,8 +302,10 @@ Accepted by @login, not proven`, and the report neutral. A red comment ends with
 label formyl: accept.` The Action makes the label the first time a result can be accepted; when its token may not, the
 comment says to create it.
 
-- **It runs nothing.** The label's run (`eval-label.yml`) decides again on the same baseline and candidate runs the
-  eval used, and updates the status, the report and the comment. The agent and the judges don't run again.
+- **It runs nothing.** The label's run (`eval-label.yml`) decides from the check's record: the comparison, policy and
+  limits the check decided on, so it accepts what the check showed. When there's no usable record, it decides again
+  on the same baseline and candidate runs the eval used. Either way it updates the status, the report and the
+  comment, and the agent and the judges don't run again.
 - **It stays in force.** While the label is on, each later commit is evaluated as usual, and a red result is accepted
   the same way.
 - **Removing it** turns the head commit's status red again (`failure`).
@@ -535,9 +542,9 @@ a word, its change, interval and counts, the cases that changed most for the sco
 runs' pages and to the comparison's.
 
 **What the comment says first.** Its title gives the colour, PASSED (green), PASSED, NOT PROVEN (gray) or FAILED
-(red), then the outcome; or ERROR: the eval did not finish (red), or SKIPPED (a fork's pull request: in the job
-summary, nothing compared). Its first line says it in words: whether formyl compared the run with a baseline, what it
-found, and why the check passed or failed.
+(red), then the outcome; or ERROR: the eval did not finish (the status's state `error`), or SKIPPED (a fork's pull
+request: in the job summary, nothing compared). Its first line says it in words: whether formyl compared the run with a
+baseline, what it found, and why the check passed or failed.
 
 - **Regression**: a scorer named in `scorers`, or `agent_error_rate`, is worse, by more than noise. The check fails.
 - **Not judged**: compared, but a named scorer couldn't be judged (above). The check fails closed, unless
@@ -558,9 +565,10 @@ pairs (matched cases with a usable score in both runs), and its missing or error
 the cases in one run only, the agent's failed trials and an unfinished run. With no scorer named, `agent_error_rate` is
 what the check judges.
 
-The check is also red when the eval itself can't finish (formyl refused or didn't answer, an unknown dataset or
-scorer, values your command wrote that couldn't be sent), and for an error in `.formyl/policy.yml`: the comment and an
-error annotation say why, with the run's link. A red comment the label can accept ends with how to accept it.
+The status is `error` when the eval itself can't finish (formyl refused or didn't answer, scores came late, an unknown
+dataset or scorer, or an empty `api-key`). The check is red for values your command wrote that couldn't be sent, and
+for an error in `.formyl/policy.yml`: the comment and an error annotation say why, with the run's link. A red comment
+the label can accept ends with how to accept it.
 
 ## Pull requests from forks
 
@@ -573,8 +581,8 @@ A fork's pull request never gets the `formyl` status or its report, with or with
 a read-only token, which can't post them. Label events on it do nothing. Teams that take fork PRs shouldn't require
 `formyl`; if they do, a ruleset's bypass list lets maintainers merge a fork's PR after reading formyl's comment.
 
-An empty `api-key` on any other event makes `formyl` red: the secret is missing or misnamed. (Dependabot's pull requests
-read Dependabot's secrets: add the key there too.)
+An empty `api-key` on any other event makes `formyl` an error (state `error`): the secret is missing or misnamed.
+(Dependabot's pull requests read Dependabot's secrets: add the key there too.)
 
 **`pull_request_target` is not supported for running a pull request's code.** It runs with your repository's secrets
 and a write token; checking out a fork's code there and running it would hand both to whoever opened the pull
